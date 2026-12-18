@@ -1,0 +1,159 @@
+# Python Plotting Guide (`jasp-graphs`)
+
+`jasp-graphs` provides 21 theme-free, APA-ready **Altair / Vega-Lite v6** statistical plot builders for NEO JASP with **zero SciPy dependency** (pure `altair` + `numpy` + `polars`).
+
+---
+
+## 1. How the Plot Architecture Works
+
+```text
+jasp-graphs / Altair (Python)         jasp.Report.plot()                 @jasp/results-ui (WebEngine)
+──────────────────────────────  ───►  ──────────────────────────  ───►   ───────────────────────────────
+Theme-free Vega-Lite v6 Chart         • to_dict(validate=False)          • APA Light / Dark / Compact theme
+• clip=True on curves/points          • >3,000 rows -> .arrow sidecar    • Live Plot Editor (<16 ms, no rerun)
+• _row_id + jasp_select               • D11 label decoding               • Auto-injected jasp_zoom & pan
+• Optional JASP color_palette         • Stamps rowCount & selectable     • SVG (<=3k) / WebGPU -> Canvas (>3k)
+                                                                         • Point brushing -> Desktop Filter
+```
+
+**Why this matters when writing plots:**
+1. **Stay theme-free:** Don't hardcode `background`, font families, or `configure_axis()` colors — `@jasp/results-ui` applies the active APA Light / Dark / Compact theme dynamically.
+2. **Never emit `jasp_zoom`:** The frontend injects and hoists `jasp_zoom` automatically across unit, layered, and marginal concat layouts.
+3. **Always clip marks (`clip=True`):** Curves, KDE ridges, regression bands, and scatter points must set `clip=True` so zooming or setting custom axis min/max in the Plot Editor never draws outside the plot frame.
+4. **Preserve factor level order:** Always pass `group_order=jasp.factor_levels(df[col])` so non-alphabetical Arrow Dictionary orders (`["High", "Medium", "Low"]`) stay intact.
+5. **Enable brushing with `_row_id`:** Pass `row_ids=df["__row_id"].to_list()` (from `view.to_polars(include_row_id=True)`) and `selectable=True`. When `selectable=False`, `_row_id` is omitted so the selection bar never appears on synthetic/summary plots.
+6. **Large datasets (`> 3,000` rows):** Keep your Polars/Pandas DataFrame attached to the Altair chart — `report.plot()` automatically externalizes tables above `3,000` rows to uncompressed Arrow IPC sidecars (`JASP_PLOT_ARROW_MIN_ROWS`) decoded in the browser via `@uwdata/flechette`.
+
+---
+
+## 2. Complete Chart Catalog (21 Builders)
+
+### Descriptives & Distributions (`jasp_graphs.descriptives`)
+
+| Function | Purpose & Key Arguments | Brushing (`_row_id`) |
+|---|---|---|
+| `descriptives_interval(groups, estimates, ci_lower, ci_upper, ...)` | Group means/estimates with error bars & optional connecting line | — |
+| `bar_plot(groups, estimates, ci_lower=None, ci_upper=None, fix_zero=True, ...)` | Bar chart with optional CI error bars | — |
+| `qq_plot(residuals, row_ids=None, standardize=True, ci_level=None, ...)` | Normal Q-Q plot with exact asymmetric Beta order-statistic CI bands | Yes |
+| `raincloud(groups, values, row_ids=None, group_order=None, horizontal=False, ...)` | Half-violin KDE ridge + boxplot + deterministic jittered points | Yes |
+| `scatter(x, y, row_ids=None, groups=None, add_regression=False, show_ci=False, ...)` | Scatter plot with optional per-group OLS line + 95% CI ribbon | Yes |
+| `box_plot(groups, values, row_ids=None, show_violin=False, show_jitter=False, ...)` | Boxplot with optional violin overlay, jitter, and outlier selection | Yes |
+| `likert_plot(items, categories, percentages, ...)` | Diverging/stacked Likert percentage bar chart | — |
+| `pareto_plot(categories, counts, show_rule_80=True, ...)` | Sorted count bars + cumulative % line + 80% reference rule | — |
+| `pie_plot(categories, counts, donut_inner_radius=0, ...)` | Pie or donut chart with optional labels | — |
+| `correlation_matrix(data, variables=None, method="pearson", ...)` | Scatterplot matrix (SPLOM) with diagonal densities & OLS lines | — |
+
+### Diagnostics & Model Evaluation (`jasp_graphs.diagnostics`)
+
+| Function | Purpose & Key Arguments | Brushing (`_row_id`) |
+|---|---|---|
+| `histogram(values, bins="auto", bin_edges=None, density=False, show_density_curve=False, ...)` | Pre-binned histogram (`bin=alt.Bin(binned=True)`) + optional KDE overlay | — |
+| `heatmap(row_labels, col_labels, values, color_scheme="redblue", domain_mid=0.0, log_scale=False, ...)` | Annotated matrix heatmap with contrast-safe auto text color | — |
+| `scree_plot(eigenvalues, simulated_eigenvalues=None, kaiser_threshold=1.0, ...)` | Factor/PCA scree plot with optional parallel-analysis line | — |
+| `residuals_plot(fitted, residuals, row_ids=None, add_smooth=True, zero_line=True, ...)` | Residuals vs. fitted with Nadaraya-Watson Gaussian smoother | Yes |
+| `roc_curve(fpr=None, tpr=None, curves=None, diagonal=True, ...)` | Single or multi-model ROC curve with chance diagonal | — |
+| `forest_plot(labels, estimates, ci_lower, ci_upper, groups=None, zero_line=True, ...)` | Coefficient / effect-size forest plot with CIs | — |
+| `trace_plot(chains, parameter_label="Parameter", ...)` | Multi-chain MCMC convergence trace plot | — |
+
+### Bayesian Plots & Evidence Helpers (`jasp_graphs.bayesian`, `jasp_graphs.evidence`)
+
+| Function | Purpose |
+|---|---|
+| `prior_and_posterior(x, prior_density, posterior_density, bf10=..., median=..., ci_lower=..., ci_upper=..., ...)` | Prior vs. posterior density with Savage-Dickey dots, CrI whisker, and BF pizza wheel |
+| `bf_robustness(rscale, bf10, user_rscale=0.7071, show_evidence_bands=True, show_max_bf=True, ...)` | Cauchy prior-width robustness curve with Jeffreys bands & max-BF marker |
+| `bf_sequential(n, bf10, show_evidence_bands=True, ...)` | Sequential BF trajectory with Jeffreys evidence bands |
+| `bf_pizza(bf10, hypothesis="two-sided", size=84)` | Standalone Bayesian evidence probability wheel |
+| `jeffreys_evidence_label()`, `bf_symbol()`, `format_bf_text()`, `bf_posterior_probs()` | Shared Jeffreys labeling & formatting helpers |
+
+### Shared Palettes (`jasp_graphs._palettes`)
+- `JASP_PALETTES` / `resolve_palette(name)`: `"colorblind"` (Okabe-Ito, 8), `"colorblindalt"` (Tol, 9), `"viridis"` (8), `"ggplot2"` (8), `"gray"`/`"grey"` (6), custom hex sequence, or `None`/`"default"` (theme default).
+
+---
+
+## 3. Examples
+
+### Canonical Plots
+
+```python
+import jasp_graphs as jg
+
+# 1. Interactive raincloud plot with _row_id brushing
+chart_rc = jg.raincloud(
+    groups=df["group"].to_list(),
+    values=df["score"].to_numpy(),
+    row_ids=df["__row_id"].to_list(),
+    group_order=["Control", "Treatment"],
+    group_label="Condition",
+    value_label="Score",
+    color_palette="colorblind",
+    selectable=True,
+)
+
+# 2. Bayesian prior & posterior with Savage-Dickey ratio and BF pizza
+chart_pp = jg.prior_and_posterior(
+    x=grid,
+    prior_density=prior_y,
+    posterior_density=post_y,
+    bf10=14.2,
+    median=0.62,
+    ci_lower=0.21,
+    ci_upper=1.03,
+    prior_at_zero=0.45,
+    posterior_at_zero=0.032,
+    parameter_label="Effect size δ",
+    bf_type="BF10",
+)
+
+# 3. Diagnostic residuals vs. fitted plot
+chart_res = jg.residuals_plot(
+    fitted=y_hat,
+    residuals=resid,
+    row_ids=row_ids,
+    add_smooth=True,
+    selectable=True,
+)
+```
+
+### Writing a Custom Altair Plot Safely
+
+```python
+import altair as alt
+import polars as pl
+
+df_plot = pl.DataFrame({
+    "x": x_vals,
+    "y": y_vals,
+    "lo": ci_lo,
+    "hi": ci_hi,
+    "_row_id": row_ids,
+})
+
+sel = alt.selection_point(name="jasp_select", fields=["_row_id"], toggle=True)
+
+ribbon = (
+    alt.Chart(df_plot)
+    .mark_area(opacity=0.2, clip=True)
+    .encode(x=alt.X("x:Q", title="Predictor"), y=alt.Y("lo:Q", title="Outcome"), y2="hi:Q")
+)
+pts = (
+    alt.Chart(df_plot)
+    .mark_circle(size=50, clip=True)
+    .encode(
+        x="x:Q",
+        y="y:Q",
+        opacity=alt.condition(sel, alt.value(0.9), alt.value(0.2)),
+        tooltip=[alt.Tooltip("x:Q", format=".3f"), alt.Tooltip("y:Q", format=".3f")],
+    )
+    .add_params(sel)
+)
+
+chart = (ribbon + pts).properties(width=460, height=320)
+report.plot("custom_fit", "Custom Model Fit", chart)
+```
+
+---
+
+## 4. Validation & Performance
+
+- In production, `jasp-sdk` serializes charts with `chart.to_dict(validate=False)` (avoiding ~50–120 ms/plot Python `jsonschema` overhead). Set `JASP_ALTAIR_VALIDATE=1` during development if you want Python-side schema checks.
+- Always run strict Node `vega-lite@6` + `vega.parse()` compilation in tests (built into `jasp-test-headless` and `verify_py_module.sh`) and target **0 errors, 0 warnings**.
