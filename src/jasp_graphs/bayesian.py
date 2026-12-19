@@ -457,12 +457,13 @@ def bf_sequential(
     log_bf10: Sequence[float] | np.ndarray | None = None,
     hypothesis: Hypothesis = "two-sided",
     bf_type: BFType = "BF10",
+    robustness_curves: dict[str, dict[str, Sequence[float] | Sequence[int] | np.ndarray | None]] | None = None,
     show_evidence_bands: bool = True,
     show_pizza: bool = True,
     width: int = 480,
     height: int = 320,
 ) -> alt.LayerChart | alt.VConcatChart:
-    """Build JASP's signature Sequential Analysis plot (cumulative BF + Jeffreys bands + pizza wheel)."""
+    """Build JASP's signature Sequential Analysis plot (cumulative BF + optional robustness curves + Jeffreys bands + pizza wheel)."""
     n_arr = np.asarray(n, dtype=np.int64)
     bf_arr = np.asarray(bf10, dtype=np.float64)
     if len(n_arr) != len(bf_arr) or len(n_arr) < 1:
@@ -478,31 +479,71 @@ def bf_sequential(
         plot_bf_type = "LogBF10"
         y_vals = [float(v) for v in log_arr]
 
-    seq_df = pl.DataFrame({"n": n_arr.tolist(), "y": y_vals})
     y_title = bf_symbol(plot_bf_type, hypothesis)
     y_scale = alt.Scale(type="linear") if plot_bf_type == "LogBF10" else alt.Scale(type="log")
 
-    line = (
-        alt.Chart(seq_df)
-        .mark_line(point=len(n_arr) <= 80, strokeWidth=2.0, clip=True)
-        .encode(
-            x=alt.X("n:Q", title="n"),
-            y=alt.Y("y:Q", title=y_title, scale=y_scale),
-            tooltip=[
-                alt.Tooltip("n:Q", title="n"),
-                alt.Tooltip("y:Q", format=".3f", title=y_title),
-            ],
+    all_y = list(y_vals)
+    all_n = [int(v) for v in n_arr.tolist()]
+    has_rob = bool(robustness_curves)
+    if robustness_curves:
+        rows_n: list[int] = list(all_n)
+        rows_y: list[float] = list(y_vals)
+        rows_prior: list[str] = ["User prior"] * len(all_n)
+        for nm, rc in robustness_curves.items():
+            if not rc or not rc.get("n"):
+                continue
+            rc_n = [int(v) for v in np.asarray(rc["n"], dtype=np.int64).tolist()]
+            rc_bf = np.asarray(rc["bf10"], dtype=np.float64)
+            rc_lbf = np.asarray(rc["log_bf10"], dtype=np.float64) if rc.get("log_bf10") is not None else None
+            rc_y = [
+                bf_display_value(float(v), plot_bf_type, log_bf10=float(rc_lbf[i]) if rc_lbf is not None else None)
+                for i, v in enumerate(rc_bf)
+            ]
+            rows_n.extend(rc_n)
+            rows_y.extend(rc_y)
+            rows_prior.extend([str(nm)] * len(rc_n))
+            all_y.extend(rc_y)
+            all_n.extend(rc_n)
+        seq_df = pl.DataFrame({"n": rows_n, "y": rows_y, "prior": rows_prior})
+        line = (
+            alt.Chart(seq_df)
+            .mark_line(point=len(n_arr) <= 80, strokeWidth=2.0, clip=True)
+            .encode(
+                x=alt.X("n:Q", title="n"),
+                y=alt.Y("y:Q", title=y_title, scale=y_scale),
+                color=alt.Color("prior:N", title="Prior"),
+                strokeDash=alt.StrokeDash("prior:N", title="Prior"),
+                tooltip=[
+                    alt.Tooltip("prior:N", title="Prior"),
+                    alt.Tooltip("n:Q", title="n"),
+                    alt.Tooltip("y:Q", format=".3f", title=y_title),
+                ],
+            )
         )
-    )
+    else:
+        seq_df = pl.DataFrame({"n": all_n, "y": y_vals})
+        line = (
+            alt.Chart(seq_df)
+            .mark_line(point=len(n_arr) <= 80, strokeWidth=2.0, clip=True)
+            .encode(
+                x=alt.X("n:Q", title="n"),
+                y=alt.Y("y:Q", title=y_title, scale=y_scale),
+                tooltip=[
+                    alt.Tooltip("n:Q", title="n"),
+                    alt.Tooltip("y:Q", format=".3f", title=y_title),
+                ],
+            )
+        )
 
     layers: list[alt.Chart] = [line]
     if show_evidence_bands:
         null_y = 0.0 if plot_bf_type == "LogBF10" else 1.0
+        fin_y = [v for v in all_y if math.isfinite(v)]
         layers = _add_jeffreys_layers(
             layers,
-            x_max=float(n_arr.max()),
-            y_min=min(min(y_vals), null_y),
-            y_max=max(max(y_vals), null_y),
+            x_max=float(max(all_n)),
+            y_min=min(min(fin_y), null_y),
+            y_max=max(max(fin_y), null_y),
             bf_type=plot_bf_type,
             hypothesis=hypothesis,
         )
@@ -524,6 +565,114 @@ def bf_sequential(
         show_pizza=True,
         width=width,
     )
-    return alt.vconcat(header, main_chart, spacing=6).resolve_scale(
-        color="independent"
+    if has_rob:
+        return alt.vconcat(header, main_chart, spacing=6).resolve_scale(
+            color="independent", strokeDash="independent"
+        )
+    return alt.vconcat(header, main_chart, spacing=6).resolve_scale(color="independent")
+
+
+def marginal_posterior(
+    x: Sequence[float] | np.ndarray,
+    density: Sequence[float] | np.ndarray,
+    *,
+    point_estimate: float | None = None,
+    point_label: str = "Median",
+    ci_lower: float | None = None,
+    ci_upper: float | None = None,
+    ci_level: float = 0.95,
+    zero_line: bool = True,
+    reference_value: float = 0.0,
+    parameter_label: str = "Parameter",
+    y_label: str = "Posterior Density",
+    x_domain: tuple[float, float] | Sequence[float] | None = None,
+    width: int = 460,
+    height: int = 300,
+) -> alt.LayerChart:
+    """Build a theme-free marginal / model-averaged posterior density chart with CrI bar & point estimate."""
+    x_arr = np.asarray(x, dtype=np.float64)
+    d_arr = np.asarray(density, dtype=np.float64)
+    if len(x_arr) != len(d_arr) or len(x_arr) < 2:
+        raise ValueError("x and density must be equal length with >= 2 points")
+    mask = np.isfinite(x_arr) & np.isfinite(d_arr)
+    x_arr = x_arr[mask]
+    d_arr = d_arr[mask]
+    if len(x_arr) < 2:
+        raise ValueError("marginal_posterior requires at least 2 finite points")
+
+    parameter_label = decode_label(parameter_label)
+    y_label = decode_label(y_label)
+    point_label = decode_label(point_label)
+
+    peak_y = float(np.max(d_arr))
+    if not math.isfinite(peak_y) or peak_y <= 0.0:
+        peak_y = 1.0
+
+    x_scale = (
+        alt.Scale(domain=[float(x_domain[0]), float(x_domain[1])], zero=False)
+        if x_domain is not None and len(x_domain) == 2
+        else alt.Scale(zero=False)
     )
+    x_enc = alt.X("x:Q", title=parameter_label, scale=x_scale)
+    y_enc = alt.Y("density:Q", title=y_label, scale=alt.Scale(zero=True))
+
+    df = pl.DataFrame({"x": x_arr.tolist(), "density": d_arr.tolist()})
+    layers: list[alt.Chart] = [
+        alt.Chart(df)
+        .mark_area(opacity=0.28, clip=True)
+        .encode(x=x_enc, y=y_enc),
+        alt.Chart(df)
+        .mark_line(strokeWidth=2.0, clip=True)
+        .encode(
+            x=x_enc,
+            y=y_enc,
+            tooltip=[
+                alt.Tooltip("x:Q", format=".4f", title=parameter_label),
+                alt.Tooltip("density:Q", format=".4f", title=y_label),
+            ],
+        ),
+    ]
+
+    if zero_line and math.isfinite(float(reference_value)):
+        layers.append(
+            alt.Chart(pl.DataFrame({"x": [float(reference_value)]}))
+            .mark_rule(strokeDash=[5, 4], opacity=0.65, strokeWidth=1.2, clip=True)
+            .encode(x=alt.X("x:Q", scale=x_scale))
+        )
+
+    ci_y = peak_y * 1.06
+    ci_pct = int(round(ci_level * 100)) if ci_level <= 1.0 else int(round(ci_level))
+    if (
+        ci_lower is not None
+        and ci_upper is not None
+        and math.isfinite(float(ci_lower))
+        and math.isfinite(float(ci_upper))
+    ):
+        ci_df = pl.DataFrame({"x": [float(ci_lower)], "x2": [float(ci_upper)], "y": [ci_y]})
+        layers.append(
+            alt.Chart(ci_df)
+            .mark_rule(strokeWidth=2.2, clip=True)
+            .encode(
+                x=alt.X("x:Q", scale=x_scale),
+                x2="x2:Q",
+                y="y:Q",
+                tooltip=[
+                    alt.Tooltip("x:Q", format=".4f", title=f"{ci_pct}% CrI Lower"),
+                    alt.Tooltip("x2:Q", format=".4f", title=f"{ci_pct}% CrI Upper"),
+                ],
+            )
+        )
+
+    if point_estimate is not None and math.isfinite(float(point_estimate)):
+        pt_df = pl.DataFrame({"x": [float(point_estimate)], "y": [ci_y]})
+        layers.append(
+            alt.Chart(pt_df)
+            .mark_point(filled=True, size=75, clip=True)
+            .encode(
+                x=alt.X("x:Q", scale=x_scale),
+                y="y:Q",
+                tooltip=[alt.Tooltip("x:Q", format=".4f", title=point_label)],
+            )
+        )
+
+    return alt.layer(*layers).properties(width=width, height=height)

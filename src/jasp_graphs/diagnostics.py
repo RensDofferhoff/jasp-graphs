@@ -20,6 +20,7 @@ def histogram(
     bin_edges: Sequence[float] | np.ndarray | None = None,
     density: bool = False,
     show_density_curve: bool = False,
+    show_rug: bool = False,
     x_label: str = "Value",
     y_label: str | None = None,
     width: int = 440,
@@ -66,25 +67,34 @@ def histogram(
             ],
         )
     )
-    if not show_density_curve or len(arr) < 2:
-        return bars.properties(width=width, height=height)
-
-    grid = np.linspace(float(edges[0]), float(edges[-1]), 160)
-    kde_y = _gaussian_kde(arr, grid)
-    kde_df = pl.DataFrame({"x": grid.tolist(), "y": kde_y.tolist()})
-    curve = (
-        alt.Chart(kde_df)
-        .mark_line(strokeWidth=2.0, clip=True)
-        .encode(
-            x=alt.X("x:Q", title=x_label),
-            y=alt.Y("y:Q", title=y_title),
-            tooltip=[
-                alt.Tooltip("x:Q", format=".3f", title=x_label),
-                alt.Tooltip("y:Q", format=".4f", title=y_title),
-            ],
+    layers: list[alt.Chart] = [bars]
+    if show_density_curve and len(arr) >= 2:
+        grid = np.linspace(float(edges[0]), float(edges[-1]), 160)
+        kde_y = _gaussian_kde(arr, grid)
+        kde_df = pl.DataFrame({"x": grid.tolist(), "y": kde_y.tolist()})
+        layers.append(
+            alt.Chart(kde_df)
+            .mark_line(strokeWidth=2.0, clip=True)
+            .encode(
+                x=alt.X("x:Q", title=x_label),
+                y=alt.Y("y:Q", title=y_title),
+                tooltip=[
+                    alt.Tooltip("x:Q", format=".3f", title=x_label),
+                    alt.Tooltip("y:Q", format=".4f", title=y_title),
+                ],
+            )
         )
-    )
-    return alt.layer(bars, curve).properties(width=width, height=height)
+    if show_rug:
+        xr = np.quantile(arr, np.linspace(0.0, 1.0, 2000)) if len(arr) > 2000 else arr
+        rug_df = pl.DataFrame({"x": xr.tolist(), "y": [0.0] * len(xr)})
+        layers.append(
+            alt.Chart(rug_df)
+            .mark_tick(orient="vertical", thickness=1.0, size=8, opacity=0.55)
+            .encode(x="x:Q", y="y:Q")
+        )
+    if len(layers) == 1:
+        return bars.properties(width=width, height=height)
+    return alt.layer(*layers).properties(width=width, height=height)
 
 
 def heatmap(
@@ -316,7 +326,7 @@ def scree_plot(
     )
     pts = (
         alt.Chart(df)
-        .mark_point(filled=True, size=65)
+        .mark_point(filled=True, size=65, clip=True)
         .encode(
             x=x_enc,
             y=y_enc,
@@ -568,7 +578,7 @@ def forest_plot(
     )
     layers.append(
         alt.Chart(df)
-        .mark_point(filled=True, size=80)
+        .mark_point(filled=True, size=80, clip=True)
         .encode(
             y=y_enc,
             x=alt.X("estimate:Q", title=x_title, scale=alt.Scale(zero=False)),

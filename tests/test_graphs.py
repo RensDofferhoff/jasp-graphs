@@ -642,3 +642,13 @@ def test_sdk_upgrade_null_x_selectable_false_clip_and_group_order() -> None:
     assert by_val[1.0] == "#ffffff"
     assert by_val[-1.0] == "#ffffff"
     assert by_val[0.0] == "#0f172a"
+
+    # 4. Explicit color.sort preservation on reversed-appearance groups + use_color_palette=False
+    rev_grps = ["1", "0", "0", "1"] * 5
+    rc_rev = _to_strict_json_spec(jg.raincloud(rev_grps, vals, group_order=["0", "1"], selectable=False))
+    assert rc_rev["layer"][0]["encoding"]["color"]["sort"] == ["0", "1"]
+    bp_nopal = _to_strict_json_spec(
+        jg.box_plot(rev_grps, vals, group_order=["0", "1"], use_color_palette=False, color_palette="colorblind")
+    )
+    rect_layers = [ly for ly in bp_nopal["layer"] if (ly.get("mark") == "rect" or (isinstance(ly.get("mark"), dict) and ly["mark"].get("type") == "rect"))]
+    assert rect_layers and rect_layers[0]["encoding"]["color"] == {"value": "#94a3b8"}

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 from statistics import NormalDist
-from typing import Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 import altair as alt
 import numpy as np
@@ -87,20 +87,84 @@ def _beta_ppf(q: float, a: float, b: float) -> float:
     return 0.5 * (lo + hi)
 
 
+def _t_crit(conf_level: float, df: int) -> float:
+    """Two-sided Student-t critical value using the module's incomplete beta inverse."""
+    if df <= 0:
+        return NormalDist().inv_cdf(0.5 + 0.5 * conf_level)
+    alpha = max(1e-12, min(1.0 - 1e-12, 1.0 - conf_level))
+    x = _beta_ppf(alpha, 0.5 * df, 0.5)
+    if x <= 0.0:
+        return NormalDist().inv_cdf(0.5 + 0.5 * conf_level)
+    return math.sqrt(df * (1.0 - x) / x)
+
+
+def _loess_1d_smooth(x: np.ndarray, y: np.ndarray, x_eval: np.ndarray, *, span: float = 0.75) -> tuple[np.ndarray, np.ndarray]:
+    """Pure-NumPy tricube local linear regression (LOESS) returning (fit, se_fit)."""
+    n = len(x)
+    q = max(3, min(n, int(math.floor(span * n))))
+    y_hat = np.empty(len(x_eval), dtype=np.float64)
+    se_hat = np.empty(len(x_eval), dtype=np.float64)
+    for idx, x0 in enumerate(x_eval.tolist()):
+        dist = np.abs(x - x0)
+        order = np.argpartition(dist, q - 1)[:q]
+        d_max = float(np.max(dist[order]))
+        if d_max <= 0.0:
+            y_hat[idx] = float(np.mean(y[order]))
+            se_hat[idx] = float(np.std(y[order], ddof=1) / math.sqrt(q)) if q > 1 else 0.0
+            continue
+        u = dist[order] / (d_max * 1.0001)
+        w = (1.0 - u ** 3) ** 3
+        xw = (x[order] - x0) / d_max
+        yw = y[order]
+        X = np.column_stack([np.ones(q, dtype=np.float64), xw])
+        xtwx = (X.T * w) @ X
+        xtwy = (X.T * w) @ yw
+        try:
+            reg = xtwx + 1e-12 * np.eye(2)
+            beta = np.linalg.solve(reg, xtwy)
+            resid = yw - (X @ beta)
+            eff_df = max(1.0, float(np.sum(w)) - 2.0)
+            s2 = float(np.sum(w * resid * resid)) / eff_df
+            inv = np.linalg.inv(reg)
+            cov = inv @ ((X.T * (w * w)) @ X) @ inv
+            y_hat[idx] = float(beta[0])
+            se_hat[idx] = math.sqrt(max(0.0, s2 * float(cov[0, 0])))
+        except np.linalg.LinAlgError:
+            w_sum = float(np.sum(w))
+            y_hat[idx] = float(np.sum(w * yw) / w_sum) if w_sum > 0 else float(np.mean(yw))
+            se_hat[idx] = 0.0
+    return y_hat, se_hat
+
+
+_R_QUANTILE_METHODS: dict[int, str] = {
+    1: "inverted_cdf",
+    2: "averaged_inverted_cdf",
+    3: "closest_observation",
+    4: "interpolated_inverted_cdf",
+    5: "hazen",
+    6: "weibull",
+    7: "linear",
+    8: "median_unbiased",
+    9: "normal_unbiased",
+}
+
+
 def descriptives_interval(
     groups: Sequence[str],
     estimates: Sequence[float],
     ci_lower: Sequence[float],
     ci_upper: Sequence[float],
     *,
+    group_order: Sequence[str] | None = None,
     group_label: str = "Group",
     value_label: str = "Value",
     interval_label: str = "95% CI",
     connect_groups: bool = True,
+    reference_value: float | None = None,
     width: int = 420,
     height: int = 300,
 ) -> alt.LayerChart:
-    """Build JASP's Descriptives Plot (group Mean/Median +/- CI/SE error bars + optional connecting line)."""
+    """Build JASP's Descriptives Plot (group Mean/Median +/- CI/SE error bars + optional connecting line & reference rule)."""
     if not (len(groups) == len(estimates) == len(ci_lower) == len(ci_upper)) or len(groups) == 0:
         raise ValueError("groups, estimates, ci_lower, and ci_upper must be non-empty and equal length")
 
@@ -108,12 +172,24 @@ def descriptives_interval(
     value_label = decode_label(value_label)
     interval_label = decode_label(interval_label)
 
+    grp_strs = [str(g) for g in groups]
+    est_f = [float(v) for v in estimates]
+    lo_f = [float(v) for v in ci_lower]
+    hi_f = [float(v) for v in ci_upper]
+    if group_order is not None:
+        ord_map = {str(g): i for i, g in enumerate(group_order)}
+        order_idx = sorted(range(len(grp_strs)), key=lambda i: (ord_map.get(grp_strs[i], len(ord_map)), i))
+        grp_strs = [grp_strs[i] for i in order_idx]
+        est_f = [est_f[i] for i in order_idx]
+        lo_f = [lo_f[i] for i in order_idx]
+        hi_f = [hi_f[i] for i in order_idx]
+
     df = pl.DataFrame(
         {
-            "group": [str(g) for g in groups],
-            "estimate": [float(v) for v in estimates],
-            "ci_lo": [float(v) for v in ci_lower],
-            "ci_hi": [float(v) for v in ci_upper],
+            "group": grp_strs,
+            "estimate": est_f,
+            "ci_lo": lo_f,
+            "ci_hi": hi_f,
         }
     )
 
@@ -135,6 +211,12 @@ def descriptives_interval(
     )
 
     layers: list[alt.Chart] = []
+    if reference_value is not None and math.isfinite(float(reference_value)):
+        layers.append(
+            alt.Chart(pl.DataFrame({"y": [float(reference_value)]}))
+            .mark_rule(strokeDash=[5, 4], opacity=0.65, strokeWidth=1.2)
+            .encode(y=alt.Y("y:Q", title=y_title))
+        )
     if connect_groups and len(groups) >= 2:
         layers.append(base.mark_line(strokeWidth=1.5).encode(y="estimate:Q"))
     layers.extend([err, pts])
@@ -147,14 +229,16 @@ def bar_plot(
     *,
     ci_lower: Sequence[float] | None = None,
     ci_upper: Sequence[float] | None = None,
+    group_order: Sequence[str] | None = None,
     group_label: str = "Group",
     value_label: str = "Value",
     interval_label: str = "",
     fix_zero: bool = True,
+    reference_value: float | None = None,
     width: int = 420,
     height: int = 300,
 ) -> alt.Chart | alt.LayerChart:
-    """Build JASP's Bar Plot (bars with optional CI/SE error bars and optional zero-fixed axis)."""
+    """Build JASP's Bar Plot (bars with optional CI/SE error bars, optional zero-fixed axis & reference rule)."""
     if len(groups) != len(estimates) or len(groups) == 0:
         raise ValueError("groups and estimates must be non-empty and equal length")
 
@@ -166,18 +250,30 @@ def bar_plot(
     if has_err and (len(ci_lower) != len(groups) or len(ci_upper) != len(groups)):
         raise ValueError("ci_lower and ci_upper must match groups length")
 
+    grp_strs = [str(g) for g in groups]
+    est_f = [float(v) for v in estimates]
+    lo_f = [float(v) for v in ci_lower] if has_err and ci_lower is not None else None
+    hi_f = [float(v) for v in ci_upper] if has_err and ci_upper is not None else None
+    if group_order is not None:
+        ord_map = {str(g): i for i, g in enumerate(group_order)}
+        order_idx = sorted(range(len(grp_strs)), key=lambda i: (ord_map.get(grp_strs[i], len(ord_map)), i))
+        grp_strs = [grp_strs[i] for i in order_idx]
+        est_f = [est_f[i] for i in order_idx]
+        if lo_f is not None and hi_f is not None:
+            lo_f = [lo_f[i] for i in order_idx]
+            hi_f = [hi_f[i] for i in order_idx]
+
     data: dict[str, list[object]] = {
-        "group": [str(g) for g in groups],
-        "estimate": [float(v) for v in estimates],
+        "group": grp_strs,
+        "estimate": est_f,
     }
     tooltips: list[alt.Tooltip] = [
         alt.Tooltip("group:N", title=group_label),
         alt.Tooltip("estimate:Q", format=".3f", title="Mean"),
     ]
-    if has_err:
-        assert ci_lower is not None and ci_upper is not None
-        data["ci_lo"] = [float(v) for v in ci_lower]
-        data["ci_hi"] = [float(v) for v in ci_upper]
+    if has_err and lo_f is not None and hi_f is not None:
+        data["ci_lo"] = lo_f
+        data["ci_hi"] = hi_f
         tooltips.extend(
             [
                 alt.Tooltip("ci_lo:Q", format=".3f", title="Lower"),
@@ -188,7 +284,8 @@ def bar_plot(
     df = pl.DataFrame(data)
     y_title = f"{value_label} ({interval_label})" if (has_err and interval_label) else value_label
     y_scale = alt.Scale(zero=fix_zero)
-    x_enc = alt.X("group:N", title=group_label, sort=list(df["group"]))
+    x_ord = list(df["group"])
+    x_enc = alt.X("group:N", title=group_label, sort=x_ord)
 
     bars = (
         alt.Chart(df)
@@ -196,23 +293,32 @@ def bar_plot(
         .encode(
             x=x_enc,
             y=alt.Y("estimate:Q", title=y_title, scale=y_scale),
-            color=alt.Color("group:N", legend=None),
+            color=alt.Color("group:N", legend=None, sort=x_ord),
             tooltip=tooltips,
         )
     )
-    if not has_err:
+    has_ref = reference_value is not None and math.isfinite(float(reference_value))
+    if not has_err and not has_ref:
         return bars.properties(width=width, height=height)
 
-    err = (
-        alt.Chart(df)
-        .mark_errorbar(ticks={"size": 12}, rule={"strokeWidth": 1.5})
-        .encode(
-            x=x_enc,
-            y=alt.Y("ci_lo:Q", title=y_title, scale=y_scale),
-            y2="ci_hi:Q",
+    layers: list[alt.Chart] = [bars]
+    if has_err:
+        layers.append(
+            alt.Chart(df)
+            .mark_errorbar(ticks={"size": 12}, rule={"strokeWidth": 1.5})
+            .encode(
+                x=x_enc,
+                y=alt.Y("ci_lo:Q", title=y_title, scale=y_scale),
+                y2="ci_hi:Q",
+            )
         )
-    )
-    return alt.layer(bars, err).properties(width=width, height=height)
+    if has_ref:
+        layers.append(
+            alt.Chart(pl.DataFrame({"y": [float(reference_value)]}))
+            .mark_rule(strokeDash=[5, 4], opacity=0.65, strokeWidth=1.2)
+            .encode(y=alt.Y("y:Q", title=y_title))
+        )
+    return alt.layer(*layers).properties(width=width, height=height)
 
 
 def qq_plot(
@@ -422,7 +528,7 @@ def raincloud(
     color_scale = alt.Scale(domain=unique_groups, range=palette_colors) if palette_colors else alt.Undefined
 
     def _grp_color(*, title: str | None = None) -> alt.Color:
-        kw: dict[str, object] = {"legend": None}
+        kw: dict[str, object] = {"legend": None, "sort": unique_groups}
         if title is not None:
             kw["title"] = title
         if color_scale is not alt.Undefined:
@@ -461,6 +567,7 @@ def raincloud(
 
         # 2. Compact boxplot centered at `g_idx`
         if show_box:
+            box_half_w = 0.14 if (not show_density and not show_points) else 0.045
             q1, med, q3 = [float(x) for x in np.percentile(g_vals, [25, 50, 75])]
             iqr = q3 - q1
             inliers_lo = g_vals[g_vals >= q1 - 1.5 * iqr]
@@ -471,8 +578,8 @@ def raincloud(
                 {
                     "group": g_name,
                     "pos": float(g_idx),
-                    "pos_lo": float(g_idx) - 0.045,
-                    "pos_hi": float(g_idx) + 0.045,
+                    "pos_lo": float(g_idx) - box_half_w,
+                    "pos_hi": float(g_idx) + box_half_w,
                     "w_lo": w_lo,
                     "q1": q1,
                     "median": med,
@@ -582,8 +689,8 @@ def raincloud(
             )
             layers.append(
                 alt.Chart(box_df)
-                .mark_tick(thickness=2.2, size=12, orient="vertical")
-                .encode(x="median:Q", y="pos:Q")
+                .mark_rule(strokeWidth=2.2)
+                .encode(x="median:Q", y="pos_lo:Q", y2="pos_hi:Q")
             )
         if pt_rows:
             px = alt.X("value:Q", title=value_label, scale=alt.Scale(zero=False)) if not axis_attached else "value:Q"
@@ -632,8 +739,8 @@ def raincloud(
             )
             layers.append(
                 alt.Chart(box_df)
-                .mark_tick(thickness=2.2, size=12, orient="horizontal")
-                .encode(x="pos:Q", y="median:Q")
+                .mark_rule(strokeWidth=2.2)
+                .encode(x="pos_lo:Q", x2="pos_hi:Q", y="median:Q")
             )
         if pt_rows:
             px = alt.X("pos:Q", axis=grp_axis, scale=grp_scale) if not axis_attached else "pos:Q"
@@ -655,17 +762,37 @@ def scatter(
     y_label: str = "Y",
     group_label: str = "Group",
     add_regression: bool = False,
+    regression_type: str = "linear",
     show_ci: bool = False,
+    ci_level: float = 0.95,
+    show_legend: bool = True,
+    marginal: bool = False,
+    plot_above: str | None = None,
+    plot_right: str | None = None,
     selectable: bool = True,
     width: int = 460,
     height: int = 340,
-) -> alt.Chart | alt.LayerChart:
+) -> alt.Chart | alt.LayerChart | alt.VConcatChart | alt.HConcatChart:
     """Build a theme-free scatter plot with standardized `_row_id` selection hooks,
-    optional grouping with `group_order` / `color_palette`, and optional OLS regression line + CI band.
+    optional grouping with `group_order` / `color_palette`, optional linear/smooth regression + CI band,
+    and optional top/right marginal density or histogram panels.
     """
     x_label = decode_label(x_label)
     y_label = decode_label(y_label)
     group_label = decode_label(group_label)
+    if regression_type not in ("linear", "smooth"):
+        raise ValueError("regression_type must be 'linear' or 'smooth'")
+
+    p_above = plot_above if plot_above is not None else ("density" if marginal else "none")
+    p_right = plot_right if plot_right is not None else ("density" if marginal else "none")
+    if p_above not in ("density", "histogram", "none") or p_right not in ("density", "histogram", "none"):
+        raise ValueError("plot_above and plot_right must be 'density', 'histogram', or 'none'")
+
+    ci_lvl = float(ci_level)
+    if math.isfinite(ci_lvl) and 1.0 < ci_lvl < 100.0:
+        ci_lvl = ci_lvl / 100.0
+    if not math.isfinite(ci_lvl) or ci_lvl <= 0.0 or ci_lvl >= 1.0:
+        ci_lvl = 0.95
 
     x_arr = np.asarray(x, dtype=np.float64)
     y_arr = np.asarray(y, dtype=np.float64)
@@ -690,6 +817,16 @@ def scatter(
     if len(x_clean) == 0:
         raise ValueError("scatter requires at least one finite (x, y) observation")
 
+    has_marginals = p_above != "none" or p_right != "none"
+    x_min, x_max = min(x_clean), max(x_clean)
+    y_min, y_max = min(y_clean), max(y_clean)
+    x_pad = max((x_max - x_min) * 0.05, 1e-6)
+    y_pad = max((y_max - y_min) * 0.05, 1e-6)
+    x_dom = [x_min - x_pad, x_max + x_pad]
+    y_dom = [y_min - y_pad, y_max + y_pad]
+    x_scale = alt.Scale(domain=x_dom, zero=False) if has_marginals else alt.Scale(zero=False)
+    y_scale = alt.Scale(domain=y_dom, zero=False) if has_marginals else alt.Scale(zero=False)
+
     data: dict[str, list[object]] = {"x": x_clean, "y": y_clean}
     tooltips: list[alt.Tooltip] = [
         alt.Tooltip("x:Q", format=".3f", title=x_label),
@@ -699,8 +836,8 @@ def scatter(
         data["_row_id"] = rids_clean
         tooltips.insert(0, alt.Tooltip("_row_id:Q", title="Row"))
 
-    x_enc = alt.X("x:Q", title=x_label, scale=alt.Scale(zero=False))
-    y_enc = alt.Y("y:Q", title=y_label, scale=alt.Scale(zero=False))
+    x_enc = alt.X("x:Q", title=x_label, scale=x_scale)
+    y_enc = alt.Y("y:Q", title=y_label, scale=y_scale)
     enc: dict[str, object] = {"x": x_enc, "y": y_enc, "tooltip": tooltips}
 
     unique_groups: list[str] | None = None
@@ -719,7 +856,11 @@ def scatter(
             if g not in unique_groups:
                 unique_groups.append(g)
         pal = resolve_palette(color_palette)
-        ckw: dict[str, object] = {"title": group_label, "sort": unique_groups}
+        ckw: dict[str, object] = {
+            "title": group_label,
+            "sort": unique_groups,
+            "legend": alt.Legend(title=group_label) if show_legend else None,
+        }
         if pal:
             ckw["scale"] = alt.Scale(domain=unique_groups, range=pal)
         color_enc = alt.Color("group:N", **ckw)
@@ -737,66 +878,200 @@ def scatter(
     if params:
         pts = pts.add_params(*params)
 
-    if not add_regression:
-        return pts.properties(width=width, height=height)
+    main_layers: list[alt.Chart] = []
+    reg_band: alt.Chart | None = None
+    reg_line: alt.Chart | None = None
+    if add_regression and len(x_clean) >= 2:
+        reg_rows: list[dict[str, object]] = []
+        subsets: list[tuple[str | None, np.ndarray, np.ndarray]] = []
+        if unique_groups is not None and "group" in data:
+            g_arr = data["group"]
+            xa_all = np.asarray(x_clean, dtype=np.float64)
+            ya_all = np.asarray(y_clean, dtype=np.float64)
+            for gn in unique_groups:
+                idx = [i for i, gv in enumerate(g_arr) if gv == gn]
+                subsets.append((gn, xa_all[idx], ya_all[idx]))
+        else:
+            subsets.append((None, np.asarray(x_clean, dtype=np.float64), np.asarray(y_clean, dtype=np.float64)))
 
-    # Compute OLS regression line (+ optional 95% confidence band)
-    reg_rows: list[dict[str, object]] = []
-    subsets: list[tuple[str | None, np.ndarray, np.ndarray]] = []
-    if unique_groups is not None and "group" in data:
-        g_arr = data["group"]
-        xa_all = np.asarray(x_clean, dtype=np.float64)
-        ya_all = np.asarray(y_clean, dtype=np.float64)
-        for gn in unique_groups:
-            idx = [i for i, gv in enumerate(g_arr) if gv == gn]
-            subsets.append((gn, xa_all[idx], ya_all[idx]))
+        for g_name, xs, ys in subsets:
+            if len(xs) < 2:
+                continue
+            sxx = float(np.sum((xs - float(np.mean(xs))) ** 2))
+            if sxx <= 0.0:
+                continue
+            grid = np.linspace(float(xs.min()), float(xs.max()), 80)
+            se_arr: np.ndarray | None = None
+            crit = NormalDist().inv_cdf(0.5 + 0.5 * ci_lvl)
+            if regression_type == "smooth" and len(xs) >= 5:
+                yhat, se_arr = _loess_1d_smooth(xs, ys, grid)
+            else:
+                x_mean = float(np.mean(xs))
+                y_mean = float(np.mean(ys))
+                slope = float(np.sum((xs - x_mean) * (ys - y_mean)) / sxx)
+                intercept = y_mean - slope * x_mean
+                yhat = intercept + slope * grid
+                if show_ci and len(xs) >= 3:
+                    resid = ys - (intercept + slope * xs)
+                    s2 = float(np.sum(resid * resid)) / float(len(xs) - 2)
+                    se_arr = np.sqrt(np.maximum(s2 * (1.0 / len(xs) + ((grid - x_mean) ** 2) / sxx), 0.0))
+                    crit = _t_crit(ci_lvl, len(xs) - 2)
+            for i, (xv, yv) in enumerate(zip(grid.tolist(), yhat.tolist())):
+                r: dict[str, object] = {"x": xv, "y": yv}
+                if g_name is not None:
+                    r["group"] = g_name
+                if show_ci and se_arr is not None:
+                    half = crit * float(se_arr[i])
+                    r["lo"] = yv - half
+                    r["hi"] = yv + half
+                reg_rows.append(r)
+
+        if reg_rows:
+            reg_df = pl.DataFrame(reg_rows)
+            if show_ci and "lo" in reg_df.columns:
+                band_enc: dict[str, object] = {"x": alt.X("x:Q", scale=x_scale), "y": alt.Y("lo:Q", scale=y_scale), "y2": "hi:Q"}
+                if color_enc is not None:
+                    band_enc["color"] = color_enc
+                reg_band = alt.Chart(reg_df).mark_area(opacity=0.18, clip=True).encode(**band_enc)
+            line_enc: dict[str, object] = {"x": alt.X("x:Q", scale=x_scale), "y": alt.Y("y:Q", scale=y_scale)}
+            if color_enc is not None:
+                line_enc["color"] = color_enc
+            reg_line = alt.Chart(reg_df).mark_line(strokeWidth=2.0, clip=True).encode(**line_enc)
+
+    if reg_band is not None:
+        main_layers.append(reg_band)
+    main_layers.append(pts)
+    if reg_line is not None:
+        main_layers.append(reg_line)
+
+    if len(main_layers) == 1:
+        main_chart: alt.Chart | alt.LayerChart = main_layers[0].properties(width=width, height=height)
     else:
-        subsets.append((None, np.asarray(x_clean, dtype=np.float64), np.asarray(y_clean, dtype=np.float64)))
-
-    for g_name, xs, ys in subsets:
-        if len(xs) < 2:
-            continue
-        x_mean = float(np.mean(xs))
-        sxx = float(np.sum((xs - x_mean) ** 2))
-        if sxx <= 0.0:
-            continue
-        y_mean = float(np.mean(ys))
-        slope = float(np.sum((xs - x_mean) * (ys - y_mean)) / sxx)
-        intercept = y_mean - slope * x_mean
-        grid = np.linspace(float(xs.min()), float(xs.max()), 50)
-        yhat = intercept + slope * grid
-        se_arr: np.ndarray | None = None
-        if show_ci and len(xs) >= 3:
-            resid = ys - (intercept + slope * xs)
-            s2 = float(np.sum(resid * resid)) / float(len(xs) - 2)
-            se_arr = np.sqrt(np.maximum(s2 * (1.0 / len(xs) + ((grid - x_mean) ** 2) / sxx), 0.0))
-        for i, (xv, yv) in enumerate(zip(grid.tolist(), yhat.tolist())):
-            r: dict[str, object] = {"x": xv, "y": yv}
-            if g_name is not None:
-                r["group"] = g_name
-            if se_arr is not None:
-                half = 1.959963984540054 * float(se_arr[i])
-                r["lo"] = yv - half
-                r["hi"] = yv + half
-            reg_rows.append(r)
-
-    if not reg_rows:
-        return pts.properties(width=width, height=height)
-
-    reg_df = pl.DataFrame(reg_rows)
-    layers: list[alt.Chart] = []
-    if show_ci and "lo" in reg_df.columns:
-        band_enc: dict[str, object] = {"x": x_enc, "y": "lo:Q", "y2": "hi:Q"}
+        mc = alt.layer(*main_layers).properties(width=width, height=height)
         if color_enc is not None:
-            band_enc["color"] = color_enc
-        layers.append(alt.Chart(reg_df).mark_area(opacity=0.18, clip=True).encode(**band_enc))
+            mc = mc.resolve_scale(color="shared").resolve_legend(color="shared")
+        main_chart = mc
 
-    layers.append(pts)
-    line_enc: dict[str, object] = {"x": x_enc, "y": y_enc}
+    if not has_marginals:
+        return main_chart
+
+    def _build_marginal(arr_vals: list[float], kind: str, vertical: bool, dom: list[float]) -> alt.Chart | alt.LayerChart | None:
+        if kind == "none" or len(arr_vals) < 2:
+            return None
+        m_size = 76
+        arr_np = np.asarray(arr_vals, dtype=np.float64)
+        dom_scale = alt.Scale(domain=dom, zero=False)
+        loop_g: list[str | None] = list(unique_groups) if unique_groups is not None else [None]
+
+        if kind == "density" and float(np.std(arr_np, ddof=1)) > 0.0:
+            m_rows: list[dict[str, object]] = []
+            for g in loop_g:
+                if g is not None and "group" in data:
+                    ga = np.asarray([v for v, gv in zip(arr_vals, data["group"]) if gv == g], dtype=np.float64)
+                else:
+                    ga = arr_np
+                if len(ga) < 2 or float(np.std(ga, ddof=1)) == 0.0:
+                    continue
+                grid = np.linspace(dom[0], dom[1], 128)
+                dens = _gaussian_kde(ga, grid)
+                for xv, dv in zip(grid.tolist(), dens.tolist()):
+                    row: dict[str, object] = {"v": xv, "d": dv}
+                    if g is not None:
+                        row["group"] = g
+                    m_rows.append(row)
+            if not m_rows:
+                return None
+            mdf = pl.DataFrame(m_rows)
+            ckw_m: dict[str, object] = {"color": color_enc} if color_enc is not None else {}
+            if vertical:
+                area_r = alt.Chart(mdf).mark_area(orient="horizontal", opacity=0.35, clip=True).encode(
+                    y=alt.Y("v:Q", axis=None, scale=dom_scale),
+                    x=alt.X("d:Q", axis=None, stack=None),
+                    **ckw_m,
+                )
+                line_r = alt.Chart(mdf).mark_line(strokeWidth=1.6, clip=True).encode(
+                    y=alt.Y("v:Q", axis=None, scale=dom_scale),
+                    x=alt.X("d:Q", axis=None),
+                    order="v:Q",
+                    **ckw_m,
+                )
+                return alt.layer(area_r, line_r).properties(width=m_size, height=height)
+            return (
+                alt.Chart(mdf)
+                .mark_area(opacity=0.35, clip=True, line={"strokeWidth": 1.6})
+                .encode(
+                    x=alt.X("v:Q", axis=None, scale=dom_scale),
+                    y=alt.Y("d:Q", axis=None, stack=None),
+                    **ckw_m,
+                )
+                .properties(width=width, height=m_size)
+            )
+
+        if kind == "histogram":
+            nb = max(2, int(math.ceil(math.log2(len(arr_np)) + 1.0)))
+            edges = (
+                np.linspace(float(arr_np.min()), float(arr_np.max()), nb + 1)
+                if float(np.std(arr_np, ddof=1)) > 0.0
+                else np.array([float(arr_np[0]) - 0.5, float(arr_np[0]) + 0.5])
+            )
+            h_rows: list[dict[str, object]] = []
+            for g in loop_g:
+                if g is not None and "group" in data:
+                    ga = np.asarray([v for v, gv in zip(arr_vals, data["group"]) if gv == g], dtype=np.float64)
+                else:
+                    ga = arr_np
+                if len(ga) == 0:
+                    continue
+                cnts, _ = np.histogram(ga, bins=edges)
+                for b0, b1, c in zip(edges[:-1].tolist(), edges[1:].tolist(), cnts.astype(int).tolist()):
+                    row_h: dict[str, object] = {"b0": b0, "b1": b1, "c": c}
+                    if g is not None:
+                        row_h["group"] = g
+                    h_rows.append(row_h)
+            if not h_rows:
+                return None
+            hdf = pl.DataFrame(h_rows)
+            h_op = 0.45 if color_enc is not None else 0.75
+            ckw_h: dict[str, object] = {"color": color_enc} if color_enc is not None else {}
+            if vertical:
+                return (
+                    alt.Chart(hdf)
+                    .mark_bar(opacity=h_op, clip=True, strokeWidth=0.5)
+                    .encode(
+                        y=alt.Y("b0:Q", bin=alt.Bin(binned=True), axis=None, scale=alt.Scale(domain=dom)),
+                        y2="b1:Q",
+                        x=alt.X("c:Q", axis=None, stack=None),
+                        **ckw_h,
+                    )
+                    .properties(width=m_size, height=height)
+                )
+            return (
+                alt.Chart(hdf)
+                .mark_bar(opacity=h_op, clip=True, strokeWidth=0.5)
+                .encode(
+                    x=alt.X("b0:Q", bin=alt.Bin(binned=True), axis=None, scale=alt.Scale(domain=dom)),
+                    x2="b1:Q",
+                    y=alt.Y("c:Q", axis=None, stack=None),
+                    **ckw_h,
+                )
+                .properties(width=width, height=m_size)
+            )
+        return None
+
+    top_chart = _build_marginal(x_clean, p_above, vertical=False, dom=x_dom)
+    right_chart = _build_marginal(y_clean, p_right, vertical=True, dom=y_dom)
+    if top_chart is None and right_chart is None:
+        return main_chart
+    if top_chart is not None and right_chart is None:
+        out: alt.VConcatChart | alt.HConcatChart = alt.vconcat(top_chart, main_chart, spacing=4)
+    elif top_chart is None and right_chart is not None:
+        out = alt.hconcat(main_chart, right_chart, spacing=4)
+    else:
+        assert top_chart is not None and right_chart is not None
+        out = alt.vconcat(top_chart, alt.hconcat(main_chart, right_chart, spacing=4), spacing=4)
     if color_enc is not None:
-        line_enc["color"] = color_enc
-    layers.append(alt.Chart(reg_df).mark_line(strokeWidth=2.0, clip=True).encode(**line_enc))
-    return alt.layer(*layers).properties(width=width, height=height)
+        out = out.resolve_scale(color="shared").resolve_legend(color="shared")
+    return out
 
 
 def box_plot(
@@ -807,21 +1082,28 @@ def box_plot(
     group_order: Sequence[str] | None = None,
     group_label: str = "Group",
     value_label: str = "Value",
+    use_color_palette: bool | None = None,
     color_palette: str | Sequence[str] | None = None,
+    show_box: bool = True,
     show_violin: bool = False,
     show_jitter: bool = False,
     show_outliers: bool = True,
+    label_outliers: bool = False,
+    quantiles_type: int = 7,
     horizontal: bool = False,
     selectable: bool = True,
     seed: int = 42,
     width: int = 460,
     height: int = 320,
 ) -> alt.LayerChart:
-    """Build JASP's Boxplot (with optional symmetric violin, jittered points, outliers,
-    explicit `group_order`, and JASP `color_palette`).
+    """Build JASP's Boxplot (with optional box, symmetric violin, jittered points, outliers,
+    outlier row labels, configurable `quantiles_type` 1..9, explicit `group_order`, and JASP `color_palette`).
     """
+    if not show_box and not show_violin and not show_jitter:
+        raise ValueError("box_plot requires at least one of show_box, show_violin, or show_jitter")
     group_label = decode_label(group_label)
     value_label = decode_label(value_label)
+    q_method = _R_QUANTILE_METHODS.get(max(1, min(9, int(quantiles_type))), "linear")
 
     val_arr = np.asarray(values, dtype=np.float64)
     grp_list = [str(g) for g in groups]
@@ -853,11 +1135,14 @@ def box_plot(
         if g not in unique_groups:
             unique_groups.append(g)
 
-    pal = resolve_palette(color_palette)
+    use_pal = True if use_color_palette is None else bool(use_color_palette)
+    pal = resolve_palette(color_palette) if use_pal else None
     color_scale = alt.Scale(domain=unique_groups, range=pal) if pal else alt.Undefined
 
-    def _grp_color() -> alt.Color:
-        kw: dict[str, object] = {"legend": None}
+    def _grp_color() -> Any:
+        if not use_pal:
+            return alt.value("#94a3b8")
+        kw: dict[str, object] = {"legend": None, "sort": unique_groups}
         if color_scale is not alt.Undefined:
             kw["scale"] = color_scale
         return alt.Color("group:N", **kw)
@@ -866,7 +1151,9 @@ def box_plot(
     violin_rows: list[dict[str, float | str]] = []
     box_rows: list[dict[str, float | str]] = []
     outlier_rows: list[dict[str, float | int | str]] = []
+    outlier_lbl_rows: list[dict[str, float | str]] = []
     jitter_rows: list[dict[str, float | int | str]] = []
+    max_outlier_labels = 100
 
     for g_idx, g_name in enumerate(unique_groups):
         g_pairs = [(v, r) for g, v, r in zip(grp_list, val_arr.tolist(), rid_list) if g == g_name]
@@ -881,7 +1168,7 @@ def box_plot(
             grid = np.linspace(lo - pad, hi + pad, 64)
             dens = _gaussian_kde(g_vals, grid)
             peak = float(dens.max()) if float(dens.max()) > 0 else 1.0
-            half_w = (dens / peak) * 0.34
+            half_w = (dens / peak) * (0.34 if len(unique_groups) > 1 else 0.24)
             for xv, hw in zip(grid.tolist(), half_w.tolist()):
                 violin_rows.append(
                     {
@@ -892,38 +1179,45 @@ def box_plot(
                     }
                 )
 
-        q1, med, q3 = [float(x) for x in np.percentile(g_vals, [25, 50, 75])]
+        q1, med, q3 = [float(x) for x in np.percentile(g_vals, [25, 50, 75], method=q_method)]
         iqr = q3 - q1
         fence_lo = q1 - 1.5 * iqr
         fence_hi = q3 + 1.5 * iqr
         inliers = g_vals[(g_vals >= fence_lo) & (g_vals <= fence_hi)]
         w_lo = float(inliers.min()) if len(inliers) else float(g_vals.min())
         w_hi = float(inliers.max()) if len(inliers) else float(g_vals.max())
-        half_box = 0.16 if not show_violin else 0.09
-        box_rows.append(
-            {
-                "group": g_name,
-                "pos": float(g_idx),
-                "pos_lo": float(g_idx) - half_box,
-                "pos_hi": float(g_idx) + half_box,
-                "w_lo": w_lo,
-                "q1": q1,
-                "median": med,
-                "q3": q3,
-                "w_hi": w_hi,
-            }
-        )
+        half_box = 0.09 if show_violin else (0.16 if len(unique_groups) > 1 else 0.12)
+        if show_box:
+            box_rows.append(
+                {
+                    "group": g_name,
+                    "pos": float(g_idx),
+                    "pos_lo": float(g_idx) - half_box,
+                    "pos_hi": float(g_idx) + half_box,
+                    "cap_lo": float(g_idx) - half_box * 0.5,
+                    "cap_hi": float(g_idx) + half_box * 0.5,
+                    "w_lo": w_lo,
+                    "q1": q1,
+                    "median": med,
+                    "q3": q3,
+                    "w_hi": w_hi,
+                }
+            )
 
-        if show_outliers and not show_jitter:
-            for xv, rid in zip(g_vals.tolist(), g_rids):
-                if xv < fence_lo or xv > fence_hi:
-                    row_o: dict[str, float | int | str] = {"group": g_name, "pos": float(g_idx), "value": xv}
-                    if selectable:
-                        row_o["_row_id"] = rid
-                    outlier_rows.append(row_o)
+        out_pairs = [(xv, rid) for xv, rid in zip(g_vals.tolist(), g_rids) if xv < fence_lo or xv > fence_hi]
+        if show_box and show_outliers and not show_jitter:
+            for xv, rid in out_pairs:
+                row_o: dict[str, float | int | str] = {"group": g_name, "pos": float(g_idx), "value": xv}
+                if selectable:
+                    row_o["_row_id"] = rid
+                outlier_rows.append(row_o)
+        if label_outliers and out_pairs:
+            lbl_pairs = sorted(out_pairs, key=lambda t: abs(t[0] - med), reverse=True)[:max_outlier_labels]
+            for xv, rid in lbl_pairs:
+                outlier_lbl_rows.append({"pos": float(g_idx), "value": xv, "label": str(rid + 1)})
 
         if show_jitter:
-            jitters = rng.uniform(-0.18, 0.18, size=len(g_vals))
+            jitters = rng.uniform(-0.10, 0.10, size=len(g_vals))
             for xv, jv, rid in zip(g_vals.tolist(), jitters.tolist(), g_rids):
                 row_j: dict[str, float | int | str] = {
                     "group": g_name,
@@ -939,17 +1233,20 @@ def box_plot(
     grp_axis = alt.Axis(values=tick_values, labelExpr=label_expr, grid=False, title=group_label)
     grp_scale = alt.Scale(domain=[-0.5, len(unique_groups) - 0.5])
 
-    box_df = pl.DataFrame(box_rows)
     layers: list[alt.Chart] = []
 
-    def _pts_layer(rows_list: list[dict[str, float | int | str]], *, size: int, opacity: float) -> alt.Chart:
+    def _pts_layer(rows_list: list[dict[str, float | int | str]], *, size: int, opacity: float, attach_axes: bool = False) -> alt.Chart:
         df_p = pl.DataFrame(rows_list)
         tt: list[alt.Tooltip] = [
             alt.Tooltip("group:N", title=group_label),
             alt.Tooltip("value:Q", format=".3f", title=value_label),
         ]
-        px = "value:Q" if horizontal else "pos:Q"
-        py = "pos:Q" if horizontal else "value:Q"
+        if horizontal:
+            px: Any = alt.X("value:Q", title=value_label, scale=alt.Scale(zero=False)) if attach_axes else "value:Q"
+            py: Any = alt.Y("pos:Q", axis=grp_axis, scale=grp_scale) if attach_axes else "pos:Q"
+        else:
+            px = alt.X("pos:Q", axis=grp_axis, scale=grp_scale) if attach_axes else "pos:Q"
+            py = alt.Y("value:Q", title=value_label, scale=alt.Scale(zero=False)) if attach_axes else "value:Q"
         if selectable:
             tt.insert(0, alt.Tooltip("_row_id:Q", title="Row"))
             sel = alt.selection_point(name="jasp_select", fields=["_row_id"], toggle=True)
@@ -972,6 +1269,7 @@ def box_plot(
             .encode(x=px, y=py, color=_grp_color(), tooltip=tt)
         )
 
+    axis_attached = False
     if horizontal:
         if violin_rows:
             layers.append(
@@ -984,38 +1282,52 @@ def box_plot(
                     color=_grp_color(),
                 )
             )
-        layers.append(
-            alt.Chart(box_df)
-            .mark_rule(strokeWidth=1.5)
-            .encode(
-                x=alt.X("w_lo:Q", title=value_label, scale=alt.Scale(zero=False)),
-                x2="w_hi:Q",
-                y=alt.Y("pos:Q", axis=grp_axis, scale=grp_scale),
-                color=_grp_color(),
+            axis_attached = True
+        if box_rows:
+            box_df = pl.DataFrame(box_rows)
+            layers.append(
+                alt.Chart(box_df)
+                .mark_rule(strokeWidth=1.5)
+                .encode(
+                    x=alt.X("w_lo:Q", title=value_label, scale=alt.Scale(zero=False)),
+                    x2="w_hi:Q",
+                    y=alt.Y("pos:Q", axis=grp_axis, scale=grp_scale),
+                    color=_grp_color(),
+                )
             )
-        )
-        layers.append(
-            alt.Chart(box_df)
-            .mark_rect(opacity=0.82, strokeWidth=1.0)
-            .encode(
-                x="q1:Q",
-                x2="q3:Q",
-                y="pos_lo:Q",
-                y2="pos_hi:Q",
-                color=_grp_color(),
-                tooltip=[
-                    alt.Tooltip("group:N", title=group_label),
-                    alt.Tooltip("q1:Q", format=".3f", title="Q1"),
-                    alt.Tooltip("median:Q", format=".3f", title="Median"),
-                    alt.Tooltip("q3:Q", format=".3f", title="Q3"),
-                ],
+            axis_attached = True
+            layers.append(
+                alt.Chart(box_df)
+                .mark_rule(strokeWidth=1.5)
+                .encode(x="w_lo:Q", y="cap_lo:Q", y2="cap_hi:Q", color=_grp_color())
             )
-        )
-        layers.append(
-            alt.Chart(box_df)
-            .mark_tick(thickness=2.2, size=18, orient="vertical")
-            .encode(x="median:Q", y="pos:Q")
-        )
+            layers.append(
+                alt.Chart(box_df)
+                .mark_rule(strokeWidth=1.5)
+                .encode(x="w_hi:Q", y="cap_lo:Q", y2="cap_hi:Q", color=_grp_color())
+            )
+            layers.append(
+                alt.Chart(box_df)
+                .mark_rect(opacity=0.82, strokeWidth=1.0)
+                .encode(
+                    x="q1:Q",
+                    x2="q3:Q",
+                    y="pos_lo:Q",
+                    y2="pos_hi:Q",
+                    color=_grp_color(),
+                    tooltip=[
+                        alt.Tooltip("group:N", title=group_label),
+                        alt.Tooltip("q1:Q", format=".3f", title="Q1"),
+                        alt.Tooltip("median:Q", format=".3f", title="Median"),
+                        alt.Tooltip("q3:Q", format=".3f", title="Q3"),
+                    ],
+                )
+            )
+            layers.append(
+                alt.Chart(box_df)
+                .mark_rule(strokeWidth=2.2)
+                .encode(x="median:Q", y="pos_lo:Q", y2="pos_hi:Q")
+            )
     else:
         if violin_rows:
             layers.append(
@@ -1028,43 +1340,69 @@ def box_plot(
                     color=_grp_color(),
                 )
             )
-        layers.append(
-            alt.Chart(box_df)
-            .mark_rule(strokeWidth=1.5)
-            .encode(
-                x=alt.X("pos:Q", axis=grp_axis, scale=grp_scale),
-                y=alt.Y("w_lo:Q", title=value_label, scale=alt.Scale(zero=False)),
-                y2="w_hi:Q",
-                color=_grp_color(),
+            axis_attached = True
+        if box_rows:
+            box_df = pl.DataFrame(box_rows)
+            layers.append(
+                alt.Chart(box_df)
+                .mark_rule(strokeWidth=1.5)
+                .encode(
+                    x=alt.X("pos:Q", axis=grp_axis, scale=grp_scale),
+                    y=alt.Y("w_lo:Q", title=value_label, scale=alt.Scale(zero=False)),
+                    y2="w_hi:Q",
+                    color=_grp_color(),
+                )
             )
-        )
-        layers.append(
-            alt.Chart(box_df)
-            .mark_rect(opacity=0.82, strokeWidth=1.0)
-            .encode(
-                x="pos_lo:Q",
-                x2="pos_hi:Q",
-                y="q1:Q",
-                y2="q3:Q",
-                color=_grp_color(),
-                tooltip=[
-                    alt.Tooltip("group:N", title=group_label),
-                    alt.Tooltip("q1:Q", format=".3f", title="Q1"),
-                    alt.Tooltip("median:Q", format=".3f", title="Median"),
-                    alt.Tooltip("q3:Q", format=".3f", title="Q3"),
-                ],
+            axis_attached = True
+            layers.append(
+                alt.Chart(box_df)
+                .mark_rule(strokeWidth=1.5)
+                .encode(x="cap_lo:Q", x2="cap_hi:Q", y="w_lo:Q", color=_grp_color())
             )
-        )
-        layers.append(
-            alt.Chart(box_df)
-            .mark_tick(thickness=2.2, size=18, orient="horizontal")
-            .encode(x="pos:Q", y="median:Q")
-        )
+            layers.append(
+                alt.Chart(box_df)
+                .mark_rule(strokeWidth=1.5)
+                .encode(x="cap_lo:Q", x2="cap_hi:Q", y="w_hi:Q", color=_grp_color())
+            )
+            layers.append(
+                alt.Chart(box_df)
+                .mark_rect(opacity=0.82, strokeWidth=1.0)
+                .encode(
+                    x="pos_lo:Q",
+                    x2="pos_hi:Q",
+                    y="q1:Q",
+                    y2="q3:Q",
+                    color=_grp_color(),
+                    tooltip=[
+                        alt.Tooltip("group:N", title=group_label),
+                        alt.Tooltip("q1:Q", format=".3f", title="Q1"),
+                        alt.Tooltip("median:Q", format=".3f", title="Median"),
+                        alt.Tooltip("q3:Q", format=".3f", title="Q3"),
+                    ],
+                )
+            )
+            layers.append(
+                alt.Chart(box_df)
+                .mark_rule(strokeWidth=2.2)
+                .encode(x="pos_lo:Q", x2="pos_hi:Q", y="median:Q")
+            )
 
-    if outlier_rows:
-        layers.append(_pts_layer(outlier_rows, size=38, opacity=0.8))
     if jitter_rows:
-        layers.append(_pts_layer(jitter_rows, size=28, opacity=0.55))
+        layers.append(_pts_layer(jitter_rows, size=28, opacity=0.55, attach_axes=not axis_attached))
+        axis_attached = True
+    elif outlier_rows:
+        layers.append(_pts_layer(outlier_rows, size=38, opacity=0.8, attach_axes=not axis_attached))
+        axis_attached = True
+
+    if outlier_lbl_rows:
+        lbl_df = pl.DataFrame(outlier_lbl_rows)
+        lx = "value:Q" if horizontal else "pos:Q"
+        ly = "pos:Q" if horizontal else "value:Q"
+        layers.append(
+            alt.Chart(lbl_df)
+            .mark_text(align="left", dx=7, fontSize=10)
+            .encode(x=lx, y=ly, text="label:N")
+        )
 
     return alt.layer(*layers).properties(width=width, height=height)
 
@@ -1491,3 +1829,246 @@ def correlation_matrix(
         grid_rows.append(alt.hconcat(*row_panels, spacing=6))
 
     return alt.vconcat(*grid_rows, spacing=6).resolve_scale(x="independent", y="independent")
+
+
+def multi_series_interval(
+    x: Sequence[Any],
+    estimates: Sequence[float],
+    series: Sequence[str],
+    *,
+    ci_lower: Sequence[float] | None = None,
+    ci_upper: Sequence[float] | None = None,
+    x_order: Sequence[str] | None = None,
+    series_order: Sequence[str] | None = None,
+    x_label: str = "Group",
+    value_label: str = "Value",
+    series_label: str = "Series",
+    interval_label: str = "95% CI",
+    connect: bool = True,
+    ribbon: bool = False,
+    color_palette: str | Sequence[str] | None = None,
+    fix_zero: bool = False,
+    width: int = 460,
+    height: int = 320,
+) -> alt.LayerChart:
+    """Build a multi-series interval / EMM / interaction plot (discrete errorbars or continuous CI ribbon)."""
+    n = len(x)
+    if n == 0 or len(estimates) != n or len(series) != n:
+        raise ValueError("x, estimates, and series must be non-empty and equal length")
+    has_ci = ci_lower is not None and ci_upper is not None
+    if has_ci and (len(ci_lower) != n or len(ci_upper) != n):  # type: ignore[arg-type]
+        raise ValueError("ci_lower and ci_upper must match x length")
+
+    x_label = decode_label(x_label)
+    value_label = decode_label(value_label)
+    series_label = decode_label(series_label)
+    interval_label = decode_label(interval_label)
+
+    x_is_num = bool(ribbon) or all(isinstance(v, (int, float, np.number)) and not isinstance(v, bool) for v in x)
+    ser_list = [str(s) for s in series]
+    obs_s = set(ser_list)
+    s_ord: list[str] = []
+    if series_order is not None:
+        for s in series_order:
+            ss = str(s)
+            if ss in obs_s and ss not in s_ord:
+                s_ord.append(ss)
+    for s in ser_list:
+        if s not in s_ord:
+            s_ord.append(s)
+
+    data: dict[str, list[Any]] = {
+        "x": [float(v) for v in x] if x_is_num else [str(v) for v in x],
+        "estimate": [float(v) for v in estimates],
+        "series": ser_list,
+    }
+    if has_ci and ci_lower is not None and ci_upper is not None:
+        data["ci_lo"] = [float(v) for v in ci_lower]
+        data["ci_hi"] = [float(v) for v in ci_upper]
+    df = pl.DataFrame(data)
+
+    if x_is_num:
+        x_enc: Any = alt.X("x:Q", title=x_label, scale=alt.Scale(zero=False))
+    else:
+        obs_x = set(data["x"])
+        x_ord: list[str] = []
+        if x_order is not None:
+            for xv in x_order:
+                xs = str(xv)
+                if xs in obs_x and xs not in x_ord:
+                    x_ord.append(xs)
+        for xv in data["x"]:
+            if xv not in x_ord:
+                x_ord.append(xv)
+        x_enc = alt.X("x:N", title=x_label, sort=x_ord)
+
+    y_title = f"{value_label} ({interval_label})" if (has_ci and interval_label) else value_label
+    y_scale = alt.Scale(zero=fix_zero)
+
+    pal = resolve_palette(color_palette)
+    ckw: dict[str, Any] = {
+        "title": series_label,
+        "sort": s_ord,
+        "legend": alt.Legend(title=series_label),
+    }
+    if pal:
+        ckw["scale"] = alt.Scale(domain=s_ord, range=pal)
+    c_enc = alt.Color("series:N", **ckw)
+
+    tooltips: list[alt.Tooltip] = [
+        alt.Tooltip("series:N", title=series_label),
+        alt.Tooltip("x:Q" if x_is_num else "x:N", title=x_label),
+        alt.Tooltip("estimate:Q", format=".3f", title="Estimate"),
+    ]
+    if has_ci:
+        tooltips.extend(
+            [
+                alt.Tooltip("ci_lo:Q", format=".3f", title="Lower"),
+                alt.Tooltip("ci_hi:Q", format=".3f", title="Upper"),
+            ]
+        )
+
+    layers: list[alt.Chart] = []
+    if has_ci:
+        if ribbon and x_is_num:
+            layers.append(
+                alt.Chart(df)
+                .mark_area(opacity=0.18, clip=True)
+                .encode(
+                    x=x_enc,
+                    y=alt.Y("ci_lo:Q", title=y_title, scale=y_scale),
+                    y2="ci_hi:Q",
+                    color=c_enc,
+                )
+            )
+        else:
+            layers.append(
+                alt.Chart(df)
+                .mark_errorbar(ticks={"size": 10}, rule={"strokeWidth": 1.5})
+                .encode(
+                    x=x_enc,
+                    y=alt.Y("ci_lo:Q", title=y_title, scale=y_scale),
+                    y2="ci_hi:Q",
+                    color=c_enc,
+                )
+            )
+    if connect:
+        layers.append(
+            alt.Chart(df)
+            .mark_line(strokeWidth=1.8, clip=True)
+            .encode(x=x_enc, y=alt.Y("estimate:Q", title=y_title, scale=y_scale), color=c_enc)
+        )
+    if not (ribbon and x_is_num):
+        layers.append(
+            alt.Chart(df)
+            .mark_point(filled=True, size=75, clip=True)
+            .encode(
+                x=x_enc,
+                y=alt.Y("estimate:Q", title=y_title, scale=y_scale),
+                color=c_enc,
+                tooltip=tooltips,
+            )
+        )
+    return (
+        alt.layer(*layers)
+        .resolve_scale(color="shared")
+        .resolve_legend(color="shared")
+        .properties(width=width, height=height)
+    )
+
+
+def frequency_bar(
+    categories: Sequence[str],
+    counts: Sequence[float] | np.ndarray,
+    *,
+    groups: Sequence[str] | None = None,
+    category_order: Sequence[str] | None = None,
+    group_order: Sequence[str] | None = None,
+    category_label: str = "Category",
+    y_label: str = "Count",
+    group_label: str = "Group",
+    position: str = "dodge",
+    color_palette: str | Sequence[str] | None = None,
+    width: int = 460,
+    height: int = 320,
+) -> alt.Chart:
+    """Build a theme-free categorical frequency bar chart (ungrouped, dodged, or stacked)."""
+    cat_list = [decode_label(str(c)) for c in categories]
+    cnt_arr = [float(v) for v in counts]
+    if len(cat_list) == 0 or len(cat_list) != len(cnt_arr):
+        raise ValueError("categories and counts must be non-empty and equal length")
+    if position not in ("dodge", "stack"):
+        raise ValueError("position must be 'dodge' or 'stack'")
+
+    category_label = decode_label(category_label)
+    y_label = decode_label(y_label)
+    group_label = decode_label(group_label)
+
+    obs_c = set(cat_list)
+    c_ord: list[str] = []
+    if category_order is not None:
+        for c in category_order:
+            cs = decode_label(str(c))
+            if cs in obs_c and cs not in c_ord:
+                c_ord.append(cs)
+    for c in cat_list:
+        if c not in c_ord:
+            c_ord.append(c)
+
+    x_enc = alt.X("category:N", title=category_label, sort=c_ord)
+
+    if groups is None:
+        df = pl.DataFrame({"category": cat_list, "value": cnt_arr})
+        return (
+            alt.Chart(df)
+            .mark_bar(width={"band": 0.65}, opacity=0.82)
+            .encode(
+                x=x_enc,
+                y=alt.Y("value:Q", title=y_label),
+                tooltip=[
+                    alt.Tooltip("category:N", title=category_label),
+                    alt.Tooltip("value:Q", format=".3g", title=y_label),
+                ],
+            )
+            .properties(width=width, height=height)
+        )
+
+    grp_list = [decode_label(str(g)) for g in groups]
+    if len(grp_list) != len(cat_list):
+        raise ValueError("groups must match categories length")
+    obs_g = set(grp_list)
+    g_ord: list[str] = []
+    if group_order is not None:
+        for g in group_order:
+            gs = decode_label(str(g))
+            if gs in obs_g and gs not in g_ord:
+                g_ord.append(gs)
+    for g in grp_list:
+        if g not in g_ord:
+            g_ord.append(g)
+
+    df = pl.DataFrame({"category": cat_list, "group": grp_list, "value": cnt_arr})
+    pal = resolve_palette(color_palette)
+    ckw: dict[str, Any] = {
+        "title": group_label,
+        "sort": g_ord,
+        "legend": alt.Legend(title=group_label),
+    }
+    if pal:
+        ckw["scale"] = alt.Scale(domain=g_ord, range=pal)
+    c_enc = alt.Color("group:N", **ckw)
+
+    enc: dict[str, Any] = {
+        "x": x_enc,
+        "y": alt.Y("value:Q", title=y_label, stack="zero" if position == "stack" else None),
+        "color": c_enc,
+        "tooltip": [
+            alt.Tooltip("category:N", title=category_label),
+            alt.Tooltip("group:N", title=group_label),
+            alt.Tooltip("value:Q", format=".3g", title=y_label),
+        ],
+    }
+    if position == "dodge":
+        enc["xOffset"] = alt.XOffset("group:N", sort=g_ord)
+
+    return alt.Chart(df).mark_bar(opacity=0.82).encode(**enc).properties(width=width, height=height)

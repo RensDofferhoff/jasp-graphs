@@ -2,13 +2,15 @@
 
 from ._labels import decode_label
 from ._palettes import JASP_PALETTES, resolve_palette
-from .bayesian import bf_pizza, bf_robustness, bf_sequential, prior_and_posterior
+from .bayesian import bf_pizza, bf_robustness, bf_sequential, marginal_posterior, prior_and_posterior
 from .descriptives import (
     bar_plot,
     box_plot,
     correlation_matrix,
     descriptives_interval,
+    frequency_bar,
     likert_plot,
+    multi_series_interval,
     pareto_plot,
     pie_plot,
     qq_plot,
@@ -53,12 +55,15 @@ __all__ = [
     "descriptives_interval",
     "forest_plot",
     "format_bf_text",
+    "frequency_bar",
     "heatmap",
     "histogram",
     "hypothesis_labels",
     "jeffreys_evidence_label",
     "jeffreys_thresholds_df",
     "likert_plot",
+    "marginal_posterior",
+    "multi_series_interval",
     "pareto_plot",
     "pie_plot",
     "prior_and_posterior",
