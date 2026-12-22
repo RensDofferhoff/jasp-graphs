@@ -157,3 +157,59 @@ report.plot("custom_fit", "Custom Model Fit", chart)
 
 - In production, `jasp-sdk` serializes charts with `chart.to_dict(validate=False)` (avoiding ~50–120 ms/plot Python `jsonschema` overhead). Set `JASP_ALTAIR_VALIDATE=1` during development if you want Python-side schema checks.
 - Always run strict Node `vega-lite@6` + `vega.parse()` compilation in tests (built into `jasp-test-headless` and `verify_py_module.sh`) and target **0 errors, 0 warnings**.
+
+---
+
+## 5. Level-2 Custom Plot Recipes (SVG, PNG & Extensible Formats)
+
+For diagrams or specialized plots that do not fit Vega-Lite (e.g., SEM path diagrams, network layouts, custom rasters, `matplotlib` figures, or future 3D formats), use the **closure-free custom plot recipe API** in `jasp-sdk` (see runnable demo in `python/modules/jasp-data-demo/src/jasp_data_demo/custom_plots_demo.py`):
+
+1. Register a top-level pure drawing function with `@jasp.plot_recipe(name, format="svg"|"png", resizable=True, params=[...])`.
+2. Pass small structured inputs via `args={...}` (strictly plain JSON — closures/DataFrames are rejected) and large tables via `data={"points": df}` (saved as Arrow IPC sidecars).
+3. Set `resizable=False` to opt out of default drag-to-resize controls (by default `resizable=True` so PNG recipes always re-render crisply at new sizes and 300 DPI).
+4. Return raw `bytes` or SVG `str` directly — or use optional clearly-named helpers (`jasp.rgba_array_to_png(rgba, dpi=ctx.dpi)` with zero plotting deps, or `jasp.matplotlib_render_helper(fig, ctx)` when your module depends on `matplotlib`).
+
+```python
+import numpy as np
+import polars as pl
+import jasp
+
+# Example A: Resizable SVG recipe with custom Plot Editor parameters
+@jasp.plot_recipe(
+    "sem_path",
+    format="svg",
+    resizable=True,
+    params=[
+        jasp.plot_param("layout", "Layout", choices=["horizontal", "tree", "circle"], default="horizontal"),
+        jasp.plot_param("show_weights", "Show weights", default=True),
+        jasp.plot_param("accent_color", "Accent color", default="#1D4ED8", color=True),
+    ],
+)
+def draw_sem_path(args: dict, data: dict[str, pl.DataFrame], ctx: jasp.PlotRenderContext) -> str:
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{ctx.width}" height="{ctx.height}">'
+        f'<rect width="100%" height="100%" fill="{ctx.background}"/>'
+        f'<text x="16" y="32" fill="{ctx.params["accent_color"]}">{args["label"]} ({ctx.params["layout"]})</text>'
+        "</svg>"
+    )
+
+# Example B: Resizable PNG recipe reading an Arrow sidecar (matplotlib helper or pure NumPy)
+@jasp.plot_recipe(
+    "density_png",
+    format="png",
+    resizable=True,
+    params=[jasp.plot_param("bandwidth", "Bandwidth", default=0.45, min=0.15, max=1.2, step=0.05)],
+)
+def draw_density_png(args: dict, data: dict[str, pl.DataFrame], ctx: jasp.PlotRenderContext) -> bytes:
+    pts = data["points"]  # Polars DataFrame reloaded from recipes/<key>_points.arrow
+    rgba = np.full((ctx.pixel_height, ctx.pixel_width, 4), 255, dtype=np.uint8)
+    # ... draw into rgba or use `jasp.matplotlib_render_helper(fig, ctx)` ...
+    return jasp.rgba_array_to_png(rgba, dpi=ctx.dpi)
+
+# Register recipes on MODULE so worker `plot_render` can re-render even after reopening `.jasp`:
+# MODULE = jasp.JaspModule(..., plot_recipes={"sem_path": draw_sem_path, "density_png": draw_density_png})
+
+# Inside your analysis:
+report.custom_plot("sem", "Path Diagram", recipe="sem_path", args={"label": "Model 1"}, width=480, height=280)
+report.custom_plot("dens", "Density Heatmap", recipe="density_png", args={}, data={"points": pts_df}, width=440, height=340)
+```
