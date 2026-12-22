@@ -13,6 +13,7 @@ import polars as pl
 
 from ._labels import decode_label
 from ._palettes import resolve_palette
+from .binning import gaussian_kde as _gaussian_kde
 
 
 def _betacf(a: float, b: float, x: float) -> float:
@@ -399,7 +400,7 @@ def qq_plot(
         sel = alt.selection_point(name="jasp_select", fields=["_row_id"], toggle=True)
         pts = (
             alt.Chart(pts_df)
-            .mark_circle(stroke="#0f172a", strokeWidth=0.6, clip=True)
+            .mark_circle(clip=True)
             .encode(
                 x=alt.X("theoretical:Q", title=x_label, scale=alt.Scale(zero=False)),
                 y=alt.Y("sample:Q", title=y_label, scale=alt.Scale(zero=False)),
@@ -449,20 +450,6 @@ def qq_plot(
         )
     layers.extend([ref_line, pts])
     return alt.layer(*layers).properties(width=width, height=height)
-
-
-def _gaussian_kde(vals: np.ndarray, grid: np.ndarray) -> np.ndarray:
-    """Lightweight Silverman-rule Gaussian KDE using pure NumPy (zero SciPy dependency)."""
-    n = len(vals)
-    if n < 2:
-        return np.zeros_like(grid)
-    sd = float(np.std(vals, ddof=1))
-    iqr = float(np.subtract(*np.percentile(vals, [75, 25])))
-    sigma = min(sd, iqr / 1.34) if (sd > 0 and iqr > 0) else max(sd, 1e-6)
-    bw = max(0.9 * sigma * (n ** (-0.2)), 1e-6)
-    diff = (grid[:, None] - vals[None, :]) / bw
-    dens = np.mean(np.exp(-0.5 * diff * diff), axis=1) / (bw * math.sqrt(2.0 * math.pi))
-    return dens
 
 
 def raincloud(
@@ -623,7 +610,7 @@ def raincloud(
             sel = alt.selection_point(name="jasp_select", fields=["_row_id"], toggle=True)
             return (
                 alt.Chart(pt_df)
-                .mark_circle(stroke="#0f172a", strokeWidth=0.6, clip=True)
+                .mark_circle(clip=True)
                 .encode(
                     x=x_enc,
                     y=y_enc,
@@ -874,7 +861,7 @@ def scatter(
         enc["opacity"] = alt.when(sel).then(alt.value(0.92)).otherwise(alt.value(0.2))
         enc["size"] = alt.when(sel).then(alt.value(65)).otherwise(alt.value(36))
 
-    pts = alt.Chart(pl.DataFrame(data)).mark_circle(stroke="#0f172a", strokeWidth=0.6, clip=True).encode(**enc)
+    pts = alt.Chart(pl.DataFrame(data)).mark_circle(clip=True).encode(**enc)
     if params:
         pts = pts.add_params(*params)
 
@@ -1252,7 +1239,7 @@ def box_plot(
             sel = alt.selection_point(name="jasp_select", fields=["_row_id"], toggle=True)
             return (
                 alt.Chart(df_p)
-                .mark_circle(stroke="#0f172a", strokeWidth=0.6, clip=True)
+                .mark_circle(clip=True)
                 .encode(
                     x=px,
                     y=py,
@@ -1668,7 +1655,7 @@ def pie_plot(
 
     arc = (
         alt.Chart(df)
-        .mark_arc(outerRadius=outer_r, innerRadius=max(0, int(donut_inner_radius)), stroke="#ffffff", strokeWidth=1.0)
+        .mark_arc(outerRadius=outer_r, innerRadius=max(0, int(donut_inner_radius)), strokeWidth=1.0)
         .encode(
             theta=alt.Theta("count:Q", stack=True),
             order=alt.Order("order:Q"),

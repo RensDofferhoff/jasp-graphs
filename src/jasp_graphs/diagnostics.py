@@ -10,7 +10,7 @@ import numpy as np
 import polars as pl
 
 from ._labels import decode_label
-from .descriptives import _gaussian_kde
+from .binning import gaussian_kde as _gaussian_kde
 
 
 def histogram(
@@ -392,7 +392,7 @@ def residuals_plot(
         sel = alt.selection_point(name="jasp_select", fields=["_row_id"], toggle=True)
         pts = (
             alt.Chart(pt_df)
-            .mark_circle(stroke="#0f172a", strokeWidth=0.6, clip=True)
+            .mark_circle(clip=True)
             .encode(
                 x=x_enc,
                 y=y_enc,

@@ -656,3 +656,39 @@ def test_sdk_upgrade_null_x_selectable_false_clip_and_group_order() -> None:
     )
     rect_layers = [ly for ly in bp_nopal["layer"] if (ly.get("mark") == "rect" or (isinstance(ly.get("mark"), dict) and ly["mark"].get("type") == "rect"))]
     assert rect_layers and rect_layers[0]["encoding"]["color"] == {"value": "#94a3b8"}
+
+
+def test_pretty_breaks_histogram_bin_edges_and_gaussian_kde() -> None:
+    # Classic JASP contNormal ranges snap cleanly to integer breaks matching R base::pretty
+    assert jg.pretty_breaks(-3.024, 2.179, n=7, min_n=1).tolist() == [-4.0, -3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0]
+    assert jg.pretty_breaks(-2.337, 3.356, n=7, min_n=1).tolist() == [-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0]
+    assert jg.pretty_breaks(0.0, 0.0, n=7, min_n=1).tolist() == [-1.0, 0.0]
+
+    # Automatic histogram rules use pretty breaks covering [min, max]; manual stays exact
+    x = np.linspace(-3.024, 2.179, 42)
+    for method in ("sturges", "scott", "doane", "fd"):
+        edges, capped = jg.histogram_bin_edges(x, bin_width_type=method)
+        assert not capped
+        assert edges[0] <= float(x.min())
+        assert edges[-1] >= float(x.max())
+        # Pretty steps are uniform and clean
+        diffs = np.diff(edges)
+        assert np.allclose(diffs, diffs[0], rtol=1e-12)
+    edges_m, capped_m = jg.histogram_bin_edges(x, bin_width_type="manual", manual_bins=10)
+    assert not capped_m
+    assert len(edges_m) == 11
+    assert edges_m[0] == pytest.approx(float(x.min()))
+    assert edges_m[-1] == pytest.approx(float(x.max()))
+
+    # FD 10,000 cap
+    extreme = np.concatenate([np.linspace(0.0, 1e-4, 500), np.array([1e6])])
+    edges_fd, capped_fd = jg.histogram_bin_edges(extreme, bin_width_type="fd")
+    assert capped_fd is True
+    assert len(edges_fd) == 10_001
+
+    # Shared Gaussian KDE integrates to ~1
+    rng = np.random.default_rng(7)
+    samp = rng.normal(0.0, 1.0, 200)
+    grid = np.linspace(-5.0, 5.0, 401)
+    dens = jg.gaussian_kde(samp, grid)
+    assert float(np.trapezoid(dens, grid)) == pytest.approx(1.0, abs=0.02)

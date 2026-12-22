@@ -3,6 +3,7 @@
 from ._labels import decode_label
 from ._palettes import JASP_PALETTES, resolve_palette
 from .bayesian import bf_pizza, bf_robustness, bf_sequential, marginal_posterior, prior_and_posterior
+from .binning import gaussian_kde, histogram_bin_edges, pretty_breaks
 from .descriptives import (
     bar_plot,
     box_plot,
@@ -58,8 +59,10 @@ __all__ = [
     "forest_plot",
     "format_bf_text",
     "frequency_bar",
+    "gaussian_kde",
     "heatmap",
     "histogram",
+    "histogram_bin_edges",
     "hypothesis_labels",
     "jeffreys_evidence_label",
     "jeffreys_thresholds_df",
@@ -68,6 +71,7 @@ __all__ = [
     "multi_series_interval",
     "pareto_plot",
     "pie_plot",
+    "pretty_breaks",
     "prior_and_posterior",
     "qq_plot",
     "raincloud",
