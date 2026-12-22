@@ -39,31 +39,65 @@ def bf_symbol(bf_type: BFType = "BF10", hypothesis: Hypothesis = "two-sided") ->
     return f"BF{h1}₀"
 
 
+def bf_incl_symbol(bf_type: BFType = "BF10") -> str:
+    """Return formatted inclusion Bayes factor symbol (`BFᵢₙcₗ`, `BFₑₓcₗ`, or `log(BFᵢₙcₗ)`)."""
+    if bf_type == "BF01":
+        return "BFₑₓcₗ"
+    if bf_type == "LogBF10":
+        return "log(BFᵢₙcₗ)"
+    return "BFᵢₙcₗ"
+
+
+def _safe_exp(x: float) -> float:
+    if math.isnan(x):
+        return float("nan")
+    if x >= 709.78:
+        return float("inf")
+    if x <= -745.0:
+        return 0.0
+    return math.exp(x)
+
+
 def bf_display_value(
-    bf10: float, bf_type: BFType = "BF10", *, log_bf10: float | None = None
+    bf10: float,
+    bf_type: BFType = "BF10",
+    *,
+    log_bf10: float | None = None,
+    allow_nan: bool = False,
 ) -> float:
     """Convert raw `BF10` into the requested display scale (`BF10`, `BF01`, or `LogBF10`).
 
     Handles float64 overflow (`bf10 == inf`) and underflow (`bf10 == 0.0`) gracefully,
-    preferring exact `log_bf10` when provided for `LogBF10`.
+    preferring exact `log_bf10` when provided. Pass `allow_nan=True` for table cells
+    that should return `float('nan')` instead of raising on invalid/missing BFs.
     """
+    has_log = log_bf10 is not None and not math.isnan(log_bf10)
     if math.isnan(bf10) or bf10 < 0.0:
-        raise ValueError(f"bf10 must be non-negative and non-NaN (got {bf10!r})")
+        if has_log:
+            bf10 = _safe_exp(float(log_bf10))  # type: ignore[arg-type]
+        elif allow_nan:
+            return float("nan")
+        else:
+            raise ValueError(f"bf10 must be non-negative and non-NaN (got {bf10!r})")
     if bf_type == "LogBF10":
-        if log_bf10 is not None and not math.isnan(log_bf10):
-            return float(log_bf10)
+        if has_log:
+            return float(log_bf10)  # type: ignore[arg-type]
         if math.isinf(bf10):
             return float("inf")
         if bf10 == 0.0:
             return float("-inf")
         return math.log(bf10)
     if bf_type == "BF01":
+        if has_log:
+            return _safe_exp(-float(log_bf10))  # type: ignore[arg-type]
         if math.isinf(bf10):
             return 0.0
         if bf10 == 0.0:
             return float("inf")
         return 1.0 / bf10
-    return bf10
+    if has_log:
+        return _safe_exp(float(log_bf10))  # type: ignore[arg-type]
+    return float(bf10)
 
 
 def bf_posterior_probs(bf10: float, *, log_bf10: float | None = None) -> tuple[float, float]:

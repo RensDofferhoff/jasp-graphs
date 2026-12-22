@@ -34,10 +34,14 @@ def test_evidence_labels_and_transforms() -> None:
     assert jg.bf_symbol("BF10", "greater") == "BF₊₀"
     assert jg.bf_symbol("BF01", "two-sided") == "BF₀₁"
     assert jg.bf_symbol("LogBF10", "less") == "log(BF₋₀)"
+    assert jg.bf_incl_symbol("BF10") == "BFᵢₙcₗ"
+    assert jg.bf_incl_symbol("BF01") == "BFₑₓcₗ"
+    assert jg.bf_incl_symbol("LogBF10") == "log(BFᵢₙcₗ)"
 
     assert jg.bf_display_value(4.0, "BF10") == pytest.approx(4.0)
     assert jg.bf_display_value(4.0, "BF01") == pytest.approx(0.25)
     assert jg.bf_display_value(4.0, "LogBF10") == pytest.approx(math.log(4.0))
+    assert math.isnan(jg.bf_display_value(math.nan, "BF10", allow_nan=True))
 
     assert jg.jeffreys_evidence_label(1.0) == "No evidence"
     assert jg.jeffreys_evidence_label(2.5) == "Anecdotal for H₁"
