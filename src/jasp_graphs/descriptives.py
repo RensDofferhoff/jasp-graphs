@@ -559,8 +559,8 @@ def raincloud(
             iqr = q3 - q1
             inliers_lo = g_vals[g_vals >= q1 - 1.5 * iqr]
             inliers_hi = g_vals[g_vals <= q3 + 1.5 * iqr]
-            w_lo = float(inliers_lo.min()) if len(inliers_lo) else float(g_vals.min())
-            w_hi = float(inliers_hi.max()) if len(inliers_hi) else float(g_vals.max())
+            w_lo = min(q1, float(inliers_lo.min())) if len(inliers_lo) else q1
+            w_hi = max(q3, float(inliers_hi.max())) if len(inliers_hi) else q3
             box_rows.append(
                 {
                     "group": g_name,
@@ -1171,8 +1171,8 @@ def box_plot(
         fence_lo = q1 - 1.5 * iqr
         fence_hi = q3 + 1.5 * iqr
         inliers = g_vals[(g_vals >= fence_lo) & (g_vals <= fence_hi)]
-        w_lo = float(inliers.min()) if len(inliers) else float(g_vals.min())
-        w_hi = float(inliers.max()) if len(inliers) else float(g_vals.max())
+        w_lo = min(q1, float(inliers.min())) if len(inliers) else q1
+        w_hi = max(q3, float(inliers.max())) if len(inliers) else q3
         half_box = 0.09 if show_violin else (0.16 if len(unique_groups) > 1 else 0.12)
         if show_box:
             box_rows.append(
