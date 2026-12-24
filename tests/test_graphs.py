@@ -9,8 +9,6 @@ from pathlib import Path
 import altair as alt
 import numpy as np
 import polars as pl
-import pyarrow as pa
-import pyarrow.ipc as pa_ipc
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -264,24 +262,12 @@ def test_jasp_graphs_decodes_d11_labels_inside_jasp_run_context(tmp_path: Path) 
     """When called inside a `jasp-sdk` RunContext, plot builders decode D11 column tokens immediately."""
     import jasp
 
-    tok_y = "jasp_enc_hex_" + "Reaction Time (ms)".encode("utf-8").hex() + "_end"
-    tok_g = "jasp_enc_hex_" + "Condition".encode("utf-8").hex() + "_end"
-    arrow_path = tmp_path / "tok.arrow"
-    schema = pa.schema(
-        [
-            pa.field(tok_y, pa.float64(), metadata={"jasp:display_name": "Reaction Time (ms)"}),
-            pa.field(tok_g, pa.utf8(), metadata={"jasp:display_name": "Condition"}),
-        ]
+    ds, d2t = jasp.testing.make_encoded_dataset(
+        {"Reaction Time (ms)": [1.0, 2.0, 3.0, 4.0], "Condition": ["A", "A", "B", "B"]},
+        tmp_path / "tok_v3",
     )
-    tbl = pa.Table.from_arrays(
-        [pa.array([1.0, 2.0, 3.0, 4.0]), pa.array(["A", "A", "B", "B"])],
-        schema=schema,
-    )
-    with pa.OSFile(str(arrow_path), "wb") as sink:
-        with pa_ipc.new_file(sink, schema) as writer:
-            writer.write_table(tbl)
-
-    ds = jasp.Dataset(arrow_path)
+    tok_y = d2t["Reaction Time (ms)"]
+    tok_g = d2t["Condition"]
     captured_specs: list[str] = []
 
     @jasp.analysis("DecodeGraphsCheck")

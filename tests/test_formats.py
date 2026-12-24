@@ -11,7 +11,6 @@ from typing import Any
 
 import altair as alt
 import polars as pl
-import pyarrow as pa
 import pytest
 
 import jasp_graphs as jg
@@ -107,7 +106,7 @@ def _compile_vl6_node(specs: list[dict[str, Any]]) -> None:
     assert proc.returncode == 0, f"Vega-Lite v6 compile errors/warnings:\n{proc.stderr}"
 
 
-def test_vl_type_for_column_across_meta_polars_pyarrow_and_strings() -> None:
+def test_vl_type_for_column_across_meta_polars_v3_and_strings() -> None:
     import jasp
 
     # ColumnMeta dataclass
@@ -123,9 +122,16 @@ def test_vl_type_for_column_across_meta_polars_pyarrow_and_strings() -> None:
     assert jg.vl_type_for_column(jasp.ColumnMeta("o", "O", "ordinal", "categorical")) == "ordinal"
     assert jg.vl_type_for_column(jasp.ColumnMeta("s", "S", "nominal", "text")) == "nominal"
 
-    # Dicts
+    # Dicts (both wire names and canonical `jasp-table-v3` physical names)
     assert jg.vl_type_for_column({"data_type": "date", "measure": "scale"}) == "temporal"
+    assert jg.vl_type_for_column({"data_type": "date32", "measure": "scale"}) == "temporal"
+    assert jg.vl_type_for_column({"data_type": "timestamp", "measure": "scale"}) == "temporal"
+    assert jg.vl_type_for_column({"data_type": "decimal128", "measure": "scale"}) == "quantitative"
+    assert jg.vl_type_for_column({"data_type": "time64", "measure": "ordinal"}) == "quantitative"
     assert jg.vl_type_for_column({"data_type": "categorical", "measure": "ordinal"}) == "ordinal"
+    assert jg.vl_type_for_column({"data_type": "dictionary", "measure": "ordinal"}) == "ordinal"
+    assert jg.vl_type_for_column({"data_type": "dictionary", "measure": "nominal"}) == "nominal"
+    assert jg.vl_type_for_column({"data_type": "utf8", "measure": "nominal"}) == "nominal"
 
     # Polars dtypes & Series
     assert jg.vl_type_for_column(pl.Date) == "temporal"
@@ -137,21 +143,16 @@ def test_vl_type_for_column_across_meta_polars_pyarrow_and_strings() -> None:
     assert jg.vl_type_for_column(pl.Enum(["A", "B"])) == "nominal"
     assert jg.vl_type_for_column(pl.Series("d", [datetime.date(2026, 1, 1)])) == "temporal"
 
-    # PyArrow DataTypes
-    assert jg.vl_type_for_column(pa.date32()) == "temporal"
-    assert jg.vl_type_for_column(pa.timestamp("us", tz="UTC")) == "temporal"
-    assert jg.vl_type_for_column(pa.duration("us")) == "quantitative"
-    assert jg.vl_type_for_column(pa.decimal128(38, 6)) == "quantitative"
-    assert jg.vl_type_for_column(pa.dictionary(pa.int32(), pa.utf8(), ordered=True)) == "ordinal"
-    assert jg.vl_type_for_column(pa.dictionary(pa.int32(), pa.utf8(), ordered=False)) == "nominal"
-    assert jg.vl_type_for_column(pa.bool_()) == "nominal"
-
     # Strings
     assert jg.vl_type_for_column("date") == "temporal"
+    assert jg.vl_type_for_column("date32") == "temporal"
     assert jg.vl_type_for_column("datetime") == "temporal"
+    assert jg.vl_type_for_column("timestamp") == "temporal"
+    assert jg.vl_type_for_column("decimal128") == "quantitative"
     assert jg.vl_type_for_column("duration") == "quantitative"
     assert jg.vl_type_for_column("ordinal") == "ordinal"
     assert jg.vl_type_for_column("text") == "nominal"
+    assert jg.vl_type_for_column("utf8") == "nominal"
 
 
 def test_vl_axis_format_for_meta_all_semantics_and_theme_free() -> None:

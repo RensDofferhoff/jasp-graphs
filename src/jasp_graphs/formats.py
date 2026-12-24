@@ -123,16 +123,16 @@ def _append_unit_hint(title: str | None, hint: str | None) -> str | None:
 
 
 def vl_type_for_column(meta_or_dtype: Any) -> str:
-    """Map a `ColumnMeta`, metadata dict, Polars/PyArrow dtype, or wire type name to a Vega-Lite v6 field type.
+    """Map a `ColumnMeta`, metadata dict, Polars dtype/Series, or wire/v3 type name to a Vega-Lite v6 field type.
 
-    - `date` / `datetime` → `"temporal"`
-    - `float64` / `int64` / `decimal` / `duration` / `time` → `"quantitative"`
-    - `categorical` / `boolean` / `text` → `"ordinal"` when `measure == "ordinal"` (or ordered Arrow dict), else `"nominal"`
+    - `date` / `date32` / `datetime` / `timestamp` → `"temporal"`
+    - `float64` / `int64` / `decimal` / `decimal128` / `duration` / `time` / `time64` → `"quantitative"`
+    - `categorical` / `dictionary` / `boolean` / `text` / `utf8` → `"ordinal"` when `measure == "ordinal"`, else `"nominal"`
     """
     if meta_or_dtype is None:
         return "quantitative"
 
-    # 1. String wire type or measurement level shorthand
+    # 1. String wire type, v3 physical type, or measurement level shorthand
     if isinstance(meta_or_dtype, str):
         s = meta_or_dtype.strip().lower()
         if s in ("date", "date32", "date64", "datetime", "timestamp", "temporal"):
@@ -145,17 +145,17 @@ def vl_type_for_column(meta_or_dtype: Any) -> str:
             return "nominal"
         return "nominal"
 
-    # 2. ColumnMeta dataclass or dict
+    # 2. ColumnMeta dataclass or dict (`jasp-table-v3` or wire names)
     data_type = _meta_get(meta_or_dtype, "data_type")
     measure = _meta_get(meta_or_dtype, "measure")
     if isinstance(data_type, str):
         dt = data_type.strip().lower()
         m = measure.strip().lower() if isinstance(measure, str) else None
-        if dt in ("date", "datetime"):
+        if dt in ("date", "date32", "date64", "datetime", "timestamp"):
             return "temporal"
-        if dt in ("float64", "int64", "decimal", "duration", "time"):
+        if dt in ("float64", "int64", "decimal", "decimal128", "duration", "time", "time64"):
             return "quantitative"
-        if dt in ("categorical", "boolean", "text"):
+        if dt in ("categorical", "dictionary", "boolean", "text", "utf8"):
             return "ordinal" if m == "ordinal" else "nominal"
 
     # 3. Polars Series / DataType (instance or class)
@@ -198,27 +198,6 @@ def vl_type_for_column(meta_or_dtype: Any) -> str:
                 ),
             ):
                 return "quantitative"
-            return "nominal"
-
-    # 4. PyArrow DataType / Field
-    pa_mod = sys.modules.get("pyarrow")
-    if pa_mod is not None:
-        obj = meta_or_dtype
-        if isinstance(obj, pa_mod.Field):
-            obj = obj.type
-        if isinstance(obj, pa_mod.DataType):
-            if pa_mod.types.is_date(obj) or pa_mod.types.is_timestamp(obj):
-                return "temporal"
-            if (
-                pa_mod.types.is_floating(obj)
-                or pa_mod.types.is_integer(obj)
-                or pa_mod.types.is_decimal(obj)
-                or pa_mod.types.is_duration(obj)
-                or pa_mod.types.is_time(obj)
-            ):
-                return "quantitative"
-            if pa_mod.types.is_dictionary(obj):
-                return "ordinal" if getattr(obj, "ordered", False) else "nominal"
             return "nominal"
 
     if isinstance(measure, str):
@@ -301,7 +280,7 @@ def vl_axis_format_for_meta(
             axis["title"] = eff_title
         return axis
 
-    if data_type == "date":
+    if data_type in ("date", "date32", "date64"):
         raw_df = _meta_get(meta, "date_format")
         fmt = raw_df.strip() if isinstance(raw_df, str) and raw_df.strip().startswith("%") else "%Y-%m-%d"
         axis["format"] = fmt
@@ -309,7 +288,7 @@ def vl_axis_format_for_meta(
             axis["title"] = base_title
         return axis
 
-    if data_type == "datetime":
+    if data_type in ("datetime", "timestamp"):
         raw_df = _meta_get(meta, "date_format")
         fmt = (
             raw_df.strip()
@@ -324,7 +303,7 @@ def vl_axis_format_for_meta(
             axis["title"] = eff_title
         return axis
 
-    if data_type == "time":
+    if data_type in ("time", "time64"):
         # Time-of-day plotted quantitatively as seconds since midnight -> HH:MM:SS
         axis["labelExpr"] = (
             "pad(floor(((datum.value % 86400) + 86400) % 86400 / 3600), 2, '0', 'left') + ':' + "
@@ -366,7 +345,7 @@ def _iso_temporal_format(meta: Any, override: str | None = None) -> str:
     if isinstance(raw_df, str) and raw_df.strip().startswith("%"):
         return raw_df.strip()
     data_type = _meta_get(meta, "data_type")
-    if isinstance(data_type, str) and data_type.strip().lower() == "datetime":
+    if isinstance(data_type, str) and data_type.strip().lower() in ("datetime", "timestamp"):
         return "%Y-%m-%d %H:%M"
     return "%Y-%m-%d"
 
