@@ -39,6 +39,13 @@ from .evidence import (
     jeffreys_evidence_label,
     jeffreys_thresholds_df,
 )
+from .formats import (
+    temporal_line,
+    temporal_tooltip,
+    temporal_x_encoding,
+    vl_axis_format_for_meta,
+    vl_type_for_column,
+)
 
 __all__ = [
     "BFType",
@@ -80,5 +87,10 @@ __all__ = [
     "roc_curve",
     "scatter",
     "scree_plot",
+    "temporal_line",
+    "temporal_tooltip",
+    "temporal_x_encoding",
     "trace_plot",
+    "vl_axis_format_for_meta",
+    "vl_type_for_column",
 ]
