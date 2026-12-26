@@ -101,8 +101,14 @@ def _t_crit(conf_level: float, df: int) -> float:
 
 def _loess_1d_smooth(x: np.ndarray, y: np.ndarray, x_eval: np.ndarray, *, span: float = 0.75) -> tuple[np.ndarray, np.ndarray]:
     """Pure-NumPy tricube local linear regression (LOESS) returning (fit, se_fit)."""
+    from .binning import _safe_mean_and_std
+
     n = len(x)
     q = max(3, min(n, int(math.floor(span * n))))
+    y_scale = float(np.max(np.abs(y))) if n > 0 else 1.0
+    if not math.isfinite(y_scale) or y_scale == 0.0 or (1e-100 < y_scale < 1e100):
+        y_scale = 1.0
+    y_s = y / y_scale if y_scale != 1.0 else y
     y_hat = np.empty(len(x_eval), dtype=np.float64)
     se_hat = np.empty(len(x_eval), dtype=np.float64)
     for idx, x0 in enumerate(x_eval.tolist()):
@@ -110,13 +116,14 @@ def _loess_1d_smooth(x: np.ndarray, y: np.ndarray, x_eval: np.ndarray, *, span: 
         order = np.argpartition(dist, q - 1)[:q]
         d_max = float(np.max(dist[order]))
         if d_max <= 0.0:
-            y_hat[idx] = float(np.mean(y[order]))
-            se_hat[idx] = float(np.std(y[order], ddof=1) / math.sqrt(q)) if q > 1 else 0.0
+            m_y, sd_y = _safe_mean_and_std(y_s[order], ddof=1)
+            y_hat[idx] = m_y * y_scale
+            se_hat[idx] = (sd_y / math.sqrt(q)) * y_scale if (q > 1 and math.isfinite(sd_y)) else 0.0
             continue
         u = dist[order] / (d_max * 1.0001)
         w = (1.0 - u ** 3) ** 3
         xw = (x[order] - x0) / d_max
-        yw = y[order]
+        yw = y_s[order]
         X = np.column_stack([np.ones(q, dtype=np.float64), xw])
         xtwx = (X.T * w) @ X
         xtwy = (X.T * w) @ yw
@@ -128,11 +135,11 @@ def _loess_1d_smooth(x: np.ndarray, y: np.ndarray, x_eval: np.ndarray, *, span: 
             s2 = float(np.sum(w * resid * resid)) / eff_df
             inv = np.linalg.inv(reg)
             cov = inv @ ((X.T * (w * w)) @ X) @ inv
-            y_hat[idx] = float(beta[0])
-            se_hat[idx] = math.sqrt(max(0.0, s2 * float(cov[0, 0])))
+            y_hat[idx] = float(beta[0]) * y_scale
+            se_hat[idx] = math.sqrt(max(0.0, s2 * float(cov[0, 0]))) * y_scale
         except np.linalg.LinAlgError:
             w_sum = float(np.sum(w))
-            y_hat[idx] = float(np.sum(w * yw) / w_sum) if w_sum > 0 else float(np.mean(yw))
+            y_hat[idx] = (float(np.sum(w * yw) / w_sum) if w_sum > 0 else float(np.mean(yw))) * y_scale
             se_hat[idx] = 0.0
     return y_hat, se_hat
 
@@ -354,9 +361,10 @@ def qq_plot(
         raise ValueError("qq_plot requires at least 2 finite values")
 
     if standardize:
-        mu = float(np.mean(vals))
-        sd = float(np.std(vals, ddof=1))
-        sample_q = (vals - mu) / sd if sd > 0.0 else (vals - mu)
+        from .binning import _safe_mean_and_std
+
+        mu, sd = _safe_mean_and_std(vals, ddof=1)
+        sample_q = (vals - mu) / sd if (math.isfinite(sd) and sd > 0.0) else (vals - mu)
     else:
         sample_q = vals.copy()
 
@@ -807,8 +815,8 @@ def scatter(
     has_marginals = p_above != "none" or p_right != "none"
     x_min, x_max = min(x_clean), max(x_clean)
     y_min, y_max = min(y_clean), max(y_clean)
-    x_pad = max((x_max - x_min) * 0.05, 1e-6)
-    y_pad = max((y_max - y_min) * 0.05, 1e-6)
+    x_pad = (x_max - x_min) * 0.05 if x_max > x_min else 1e-6
+    y_pad = (y_max - y_min) * 0.05 if y_max > y_min else 1e-6
     x_dom = [x_min - x_pad, x_max + x_pad]
     y_dom = [y_min - y_pad, y_max + y_pad]
     x_scale = alt.Scale(domain=x_dom, zero=False) if has_marginals else alt.Scale(zero=False)
@@ -884,24 +892,31 @@ def scatter(
         for g_name, xs, ys in subsets:
             if len(xs) < 2:
                 continue
-            sxx = float(np.sum((xs - float(np.mean(xs))) ** 2))
-            if sxx <= 0.0:
+            sx = float(np.max(np.abs(xs)))
+            sy = float(np.max(np.abs(ys)))
+            scale_x = sx if (math.isfinite(sx) and (sx >= 1e100 or (0.0 < sx <= 1e-100))) else 1.0
+            scale_y = sy if (math.isfinite(sy) and (sy >= 1e100 or (0.0 < sy <= 1e-100))) else 1.0
+            xs_s = xs / scale_x if scale_x != 1.0 else xs
+            ys_s = ys / scale_y if scale_y != 1.0 else ys
+            x_mean_s = float(np.mean(xs_s))
+            sxx_s = float(np.sum((xs_s - x_mean_s) ** 2))
+            if not math.isfinite(sxx_s) or sxx_s <= 0.0:
                 continue
             grid = np.linspace(float(xs.min()), float(xs.max()), 80)
+            grid_s = grid / scale_x if scale_x != 1.0 else grid
             se_arr: np.ndarray | None = None
             crit = NormalDist().inv_cdf(0.5 + 0.5 * ci_lvl)
             if regression_type == "smooth" and len(xs) >= 5:
                 yhat, se_arr = _loess_1d_smooth(xs, ys, grid)
             else:
-                x_mean = float(np.mean(xs))
-                y_mean = float(np.mean(ys))
-                slope = float(np.sum((xs - x_mean) * (ys - y_mean)) / sxx)
-                intercept = y_mean - slope * x_mean
-                yhat = intercept + slope * grid
+                y_mean_s = float(np.mean(ys_s))
+                slope_s = float(np.sum((xs_s - x_mean_s) * (ys_s - y_mean_s)) / sxx_s)
+                intercept_s = y_mean_s - slope_s * x_mean_s
+                yhat = (intercept_s + slope_s * grid_s) * scale_y
                 if show_ci and len(xs) >= 3:
-                    resid = ys - (intercept + slope * xs)
-                    s2 = float(np.sum(resid * resid)) / float(len(xs) - 2)
-                    se_arr = np.sqrt(np.maximum(s2 * (1.0 / len(xs) + ((grid - x_mean) ** 2) / sxx), 0.0))
+                    resid_s = ys_s - (intercept_s + slope_s * xs_s)
+                    s2_s = float(np.sum(resid_s * resid_s)) / float(len(xs) - 2)
+                    se_arr = np.sqrt(np.maximum(s2_s * (1.0 / len(xs) + ((grid_s - x_mean_s) ** 2) / sxx_s), 0.0)) * scale_y
                     crit = _t_crit(ci_lvl, len(xs) - 2)
             for i, (xv, yv) in enumerate(zip(grid.tolist(), yhat.tolist())):
                 r: dict[str, object] = {"x": xv, "y": yv}
@@ -943,6 +958,8 @@ def scatter(
         return main_chart
 
     def _build_marginal(arr_vals: list[float], kind: str, vertical: bool, dom: list[float]) -> alt.Chart | alt.LayerChart | None:
+        from .binning import _safe_std
+
         if kind == "none" or len(arr_vals) < 2:
             return None
         m_size = 76
@@ -950,14 +967,16 @@ def scatter(
         dom_scale = alt.Scale(domain=dom, zero=False)
         loop_g: list[str | None] = list(unique_groups) if unique_groups is not None else [None]
 
-        if kind == "density" and float(np.std(arr_np, ddof=1)) > 0.0:
+        arr_sd = _safe_std(arr_np, ddof=1)
+        if kind == "density" and math.isfinite(arr_sd) and arr_sd > 0.0:
             m_rows: list[dict[str, object]] = []
             for g in loop_g:
                 if g is not None and "group" in data:
                     ga = np.asarray([v for v, gv in zip(arr_vals, data["group"]) if gv == g], dtype=np.float64)
                 else:
                     ga = arr_np
-                if len(ga) < 2 or float(np.std(ga, ddof=1)) == 0.0:
+                ga_sd = _safe_std(ga, ddof=1)
+                if len(ga) < 2 or not math.isfinite(ga_sd) or ga_sd == 0.0:
                     continue
                 grid = np.linspace(dom[0], dom[1], 128)
                 dens = _gaussian_kde(ga, grid)
@@ -998,7 +1017,7 @@ def scatter(
             nb = max(2, int(math.ceil(math.log2(len(arr_np)) + 1.0)))
             edges = (
                 np.linspace(float(arr_np.min()), float(arr_np.max()), nb + 1)
-                if float(np.std(arr_np, ddof=1)) > 0.0
+                if (math.isfinite(arr_sd) and arr_sd > 0.0)
                 else np.array([float(arr_np[0]) - 0.5, float(arr_np[0]) + 0.5])
             )
             h_rows: list[dict[str, object]] = []

@@ -678,3 +678,26 @@ def test_pretty_breaks_histogram_bin_edges_and_gaussian_kde() -> None:
     grid = np.linspace(-5.0, 5.0, 401)
     dens = jg.gaussian_kde(samp, grid)
     assert float(np.trapezoid(dens, grid)) == pytest.approx(1.0, abs=0.02)
+
+
+@pytest.mark.parametrize("scale", [1e99, 1e200, 1e-100, 1e-200])
+def test_extreme_scale_plots_no_overflow_warnings(scale: float) -> None:
+    import warnings
+
+    rng = np.random.default_rng(7)
+    x = rng.normal(0.0, 1.0, 50) * scale
+    y = (x * 0.5) + rng.normal(0.0, 0.2, 50) * scale
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", RuntimeWarning)
+        h = jg.histogram(x, show_density_curve=True)
+        q = jg.qq_plot(x, standardize=True)
+        sc = jg.scatter(x, y, add_regression=True, show_ci=True)
+        sc_m = jg.scatter(x, y, plot_above="density", plot_right="histogram")
+        edges, _ = jg.histogram_bin_edges(x, bin_width_type="scott")
+    assert [w for w in caught if issubclass(w.category, RuntimeWarning)] == []
+    assert h.to_dict() is not None
+    assert q.to_dict() is not None
+    assert sc.to_dict() is not None
+    assert sc_m.to_dict() is not None
+    assert len(edges) >= 2

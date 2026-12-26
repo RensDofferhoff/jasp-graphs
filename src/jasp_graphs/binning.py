@@ -175,16 +175,16 @@ def histogram_bin_edges(
     if kind == "sturges":
         k = max(1, int(math.ceil(math.log2(n) + 1.0)))
     elif kind == "scott":
-        sd = float(np.std(arr, ddof=1)) if n > 1 else 0.0
-        h = 3.5 * sd * (n ** (-1.0 / 3.0)) if sd > 0.0 else 0.0
+        sd = _safe_std(arr, ddof=1) if n > 1 else 0.0
+        h = 3.5 * sd * (n ** (-1.0 / 3.0)) if (math.isfinite(sd) and sd > 0.0) else 0.0
         k = max(1, int(math.ceil((hi - lo) / h))) if h > 0.0 else 1
     elif kind == "fd":
         q75, q25 = _r_quantile_type7(arr, [0.75, 0.25])
         iqr = q75 - q25
         h = 2.0 * iqr * (n ** (-1.0 / 3.0)) if iqr > 0.0 else 0.0
         if h <= 0.0:
-            sd = float(np.std(arr, ddof=1)) if n > 1 else 0.0
-            h = 3.5 * sd * (n ** (-1.0 / 3.0)) if sd > 0.0 else 0.0
+            sd = _safe_std(arr, ddof=1) if n > 1 else 0.0
+            h = 3.5 * sd * (n ** (-1.0 / 3.0)) if (math.isfinite(sd) and sd > 0.0) else 0.0
         k = max(1, int(math.ceil((hi - lo) / h))) if h > 0.0 else 1
         if k > 10_000:
             k = 10_000
@@ -194,9 +194,9 @@ def histogram_bin_edges(
             k = 1
         else:
             sigma_g1 = math.sqrt((6.0 * (n - 2.0)) / ((n + 1.0) * (n + 3.0)))
-            sd = float(np.std(arr, ddof=1))
-            if sd > 0.0:
-                g1 = abs(float(np.mean(((arr - float(np.mean(arr))) / sd) ** 3)))
+            mean, sd = _safe_mean_and_std(arr, ddof=1)
+            if math.isfinite(sd) and sd > 0.0:
+                g1 = abs(float(np.mean(((arr - mean) / sd) ** 3)))
             else:
                 g1 = 0.0
             k = max(1, int(math.ceil(1.0 + math.log2(n) + math.log2(1.0 + g1 / sigma_g1))))
@@ -211,6 +211,36 @@ def histogram_bin_edges(
     return (np.linspace(lo, hi, k + 1, dtype=np.float64), capped)
 
 
+def _safe_mean_and_std(arr: np.ndarray, ddof: int = 1) -> tuple[float, float]:
+    n = len(arr)
+    if n == 0:
+        return (math.nan, math.nan)
+    scale = float(np.max(np.abs(arr)))
+    if not math.isfinite(scale):
+        return (math.nan, math.nan)
+    if scale == 0.0:
+        return (0.0, 0.0 if n > ddof else math.nan)
+    if 1e-100 < scale < 1e100:
+        mean = float(np.mean(arr))
+        if n <= ddof:
+            return (mean, math.nan)
+        return (mean, float(np.std(arr, ddof=ddof)))
+    scaled = arr / scale
+    mean_s = float(np.mean(scaled))
+    mean = mean_s * scale
+    if n <= ddof:
+        return (mean, math.nan)
+    dev = scaled - mean_s
+    dev_scale = float(np.max(np.abs(dev)))
+    if dev_scale == 0.0:
+        return (mean, 0.0)
+    return (mean, float(np.std(dev / dev_scale, ddof=ddof)) * dev_scale * scale)
+
+
+def _safe_std(arr: np.ndarray, ddof: int = 1) -> float:
+    return _safe_mean_and_std(arr, ddof=ddof)[1]
+
+
 def gaussian_kde(vals: np.ndarray | Sequence[float], grid: np.ndarray | Sequence[float]) -> np.ndarray:
     """Lightweight Silverman-rule (`bw.nrd0`) Gaussian KDE using pure NumPy (zero SciPy dependency)."""
     v = np.asarray(vals, dtype=np.float64)
@@ -219,10 +249,17 @@ def gaussian_kde(vals: np.ndarray | Sequence[float], grid: np.ndarray | Sequence
     n = len(v)
     if n < 2:
         return np.zeros_like(g, dtype=np.float64)
-    sd = float(np.std(v, ddof=1))
+    sd = _safe_std(v, ddof=1)
     q75, q25 = _r_quantile_type7(v, [0.75, 0.25])
     iqr = q75 - q25
-    sigma = min(sd, iqr / 1.34) if (sd > 0.0 and iqr > 0.0) else max(sd, 1e-6)
-    bw = max(0.9 * sigma * (n ** (-0.2)), 1e-6)
+    if not math.isfinite(sd) or sd <= 0.0:
+        sigma = (iqr / 1.34) if (math.isfinite(iqr) and iqr > 0.0) else 1e-6
+    elif math.isfinite(iqr) and iqr > 0.0:
+        sigma = min(sd, iqr / 1.34)
+    else:
+        sigma = sd
+    bw = 0.9 * sigma * (n ** (-0.2))
+    if not math.isfinite(bw) or bw <= 0.0:
+        bw = 1e-6
     diff = (g[:, None] - v[None, :]) / bw
     return np.mean(np.exp(-0.5 * diff * diff), axis=1) / (bw * math.sqrt(2.0 * math.pi))
