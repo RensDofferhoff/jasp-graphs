@@ -241,6 +241,43 @@ def _safe_std(arr: np.ndarray, ddof: int = 1) -> float:
     return _safe_mean_and_std(arr, ddof=ddof)[1]
 
 
+def bw_nrd0(values: np.ndarray | Sequence[float]) -> float:
+    """Scale-invariant Silverman rule-of-thumb Gaussian KDE bandwidth matching R `stats::bw.nrd0`.
+
+    Pure NumPy implementation (zero SciPy / `jasp-stats` dependency) safe across extreme float scales.
+    """
+    arr = np.asarray(values, dtype=np.float64)
+    arr = arr[np.isfinite(arr)]
+    n = len(arr)
+    if n < 2:
+        return 1.0
+    if bool(np.all(arr == arr[0])):
+        lo = abs(float(arr[0])) if abs(float(arr[0])) > 0.0 else 1.0
+        return 0.9 * lo * (n ** (-0.2))
+
+    mu, _ = _safe_mean_and_std(arr, ddof=1)
+    if not math.isfinite(mu):
+        return 1.0
+    d = arr - mu
+    scale = float(np.max(np.abs(d)))
+    if scale == 0.0 or not math.isfinite(scale):
+        lo = abs(float(arr[0])) if abs(float(arr[0])) > 0.0 else 1.0
+        return 0.9 * lo * (n ** (-0.2))
+
+    u = d / scale
+    hi = float(np.std(u, ddof=1))
+    q75, q25 = _r_quantile_type7(u, [0.75, 0.25])
+    iqr_scale = (q75 - q25) / 1.34
+    lo_u = min(hi, iqr_scale) if iqr_scale > 0.0 else hi
+    if lo_u <= 0.0:
+        if hi > 0.0:
+            lo_u = hi
+        else:
+            lo = abs(float(arr[0])) if abs(float(arr[0])) > 0.0 else 1.0
+            return 0.9 * lo * (n ** (-0.2))
+    return float(0.9 * lo_u * (n ** (-0.2)) * scale)
+
+
 def gaussian_kde(vals: np.ndarray | Sequence[float], grid: np.ndarray | Sequence[float]) -> np.ndarray:
     """Lightweight Silverman-rule (`bw.nrd0`) Gaussian KDE using pure NumPy (zero SciPy dependency)."""
     v = np.asarray(vals, dtype=np.float64)
@@ -263,3 +300,73 @@ def gaussian_kde(vals: np.ndarray | Sequence[float], grid: np.ndarray | Sequence
         bw = 1e-6
     diff = (g[:, None] - v[None, :]) / bw
     return np.mean(np.exp(-0.5 * diff * diff), axis=1) / (bw * math.sqrt(2.0 * math.pi))
+
+
+def fft_gaussian_kde(
+    values: np.ndarray | Sequence[float],
+    *,
+    n_grid: int = 512,
+    bw: float | None = None,
+    cut: float = 3.0,
+    adjust: float = 1.0,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Fast O(N + M log M) binned FFT Gaussian KDE matching R `stats::density.default`.
+
+    Uses linear binning (`massdist`) onto a `2 * M`-padded grid with analytical Gaussian FFT
+    convolution and scale-invariant standardization to avoid overflow/underflow on extreme scales.
+
+    Returns `(x_grid, y_density, bandwidth)`.
+    """
+    arr = np.asarray(values, dtype=np.float64)
+    arr = arr[np.isfinite(arr)]
+    n = len(arr)
+    if n < 2:
+        raise ValueError("KDE requires at least 2 finite values")
+    adj = float(adjust)
+    if not math.isfinite(adj) or adj <= 0.0:
+        raise ValueError("KDE adjust must be positive and finite")
+    base_bw = float(bw) if (bw is not None and float(bw) > 0.0) else bw_nrd0(arr)
+    bandwidth = adj * base_bw
+    if bandwidth <= 0.0 or not math.isfinite(bandwidth):
+        raise ValueError("KDE bandwidth must be positive and finite")
+
+    # Standardize to O(1) coordinates so FFT frequency / step arithmetic never overflows or underflows.
+    mu, _ = _safe_mean_and_std(arr, ddof=1)
+    if not math.isfinite(mu):
+        mu = 0.0
+    d = arr - mu
+    scale = max(float(np.max(np.abs(d))), bandwidth)
+    if scale <= 0.0 or not math.isfinite(scale):
+        scale = 1.0
+    u = d / scale
+    bw_u = bandwidth / scale
+
+    lo = float(u.min()) - float(cut) * bw_u
+    hi = float(u.max()) + float(cut) * bw_u
+    if hi <= lo:
+        hi = lo + 1.0
+
+    target = max(2, int(n_grid))
+    m = 1
+    while m < target:
+        m <<= 1
+    step = (hi - lo) / (m - 1)
+
+    # Linearly bin observations onto grid indices [0, m - 1]
+    pos = (u - lo) / step
+    idx_lo = np.floor(pos).astype(np.int64)
+    frac = pos - idx_lo
+    weights = np.zeros(2 * m, dtype=np.float64)
+    valid_lo = (idx_lo >= 0) & (idx_lo < m)
+    valid_hi = (idx_lo + 1 >= 0) & (idx_lo + 1 < m)
+    np.add.at(weights, idx_lo[valid_lo], (1.0 - frac[valid_lo]) / n)
+    np.add.at(weights, idx_lo[valid_hi] + 1, frac[valid_hi] / n)
+
+    # Exact Gaussian kernel in frequency domain (mirrors R `density.default` kords)
+    kords = np.fft.fftfreq(2 * m, d=step)
+    kernel_ft = np.exp(-2.0 * (math.pi * bw_u * kords) ** 2)
+    y_full = np.fft.ifft(np.fft.fft(weights) * kernel_ft).real / step
+    with np.errstate(over="ignore", under="ignore"):
+        y_grid = np.maximum(0.0, y_full[:m]) / scale
+    x_grid = mu + np.linspace(lo, hi, m, dtype=np.float64) * scale
+    return x_grid, y_grid, bandwidth

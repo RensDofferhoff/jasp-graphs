@@ -42,6 +42,31 @@ Theme-free Vega-Lite v6 Chart         • to_dict(validate=False)          • A
 | `pareto_plot(categories, counts, show_rule_80=True, ...)` | Sorted count bars + cumulative % line + 80% reference rule | — |
 | `pie_plot(categories, counts, donut_inner_radius=0, ...)` | Pie or donut chart with optional labels | — |
 | `correlation_matrix(data, variables=None, method="pearson", ...)` | Scatterplot matrix (SPLOM) with diagonal densities & OLS lines | — |
+| `correlation_matrix_grid(columns, var_labels, stat_mat=None, use_ranks=False, scatter_upper=False, lower_panels=None, ...)` | Configurable NxN correlation grid (diagonal hist+KDE, OLS scatter, precomputed stat/CI or custom panels, rank transform) | — |
+| `pair_bar_chart(label1, label2, mean1, mean2, se1, se2, n, error_type="ci", ci_level=0.95, ...)` | Paired-samples mean bar chart with within-subjects SE or Student-t CI error bars | — |
+
+### Time-Series Charts (`jasp_graphs.timeseries`, lazily loaded)
+
+| Function | Purpose & Key Arguments | Brushing (`_row_id`) |
+|---|---|---|
+| `time_axis_encoding(field, title, is_date=False, time_meta=None, ...)` | Consistent `(alt.X, alt.Tooltip)` for temporal or numeric time axes | — |
+| `ribbon_line_chart(t, mean, lo=None, hi=None, ribbons=None, obs_t=None, obs_y=None, split_x=None, hlines=(), vlines=(), ...)` | Line + single or multi-level credible/confidence ribbons + optional observed overlay & forecast divider | Optional |
+| `time_series_chart(t, y, plot_type="both", distribution="none", smoother_xy=None, ...)` | Observed time series (NA-gap preserving) with optional smoother & right marginal density/histogram | Yes |
+| `acf_pacf_chart(lags, values, ci_upper=None, ci_lower=None, ci_lags=None, style="stem", ...)` | ACF / PACF correlogram with shaded & blue dashed ±CI bands | — |
+| `lag_plot_chart(x_lag, y_curr, lag=1, x_title="", y_title="", smoother_xy=None, ...)` | Lag scatter plot (`y_t` vs `y_{t-lag}`) with optional smoother & CI ribbon | Yes |
+
+### Flexplot Core (`jasp_graphs.flexplot`, lazily loaded)
+
+| Function | Purpose & Key Arguments | Brushing (`_row_id`) |
+|---|---|---|
+| `build_flexplot_chart(df, dependent, variables=(), paneled_vars=(), fit_type="Loess", intervals="Quartiles", ghost=True, related=False, smoother_fn=None, ...)` | Pure Altair/Polars/NumPy Flexplot (0/1/2 predictors, 0/1/2 panels, beeswarm, ghost lines, related pairs, custom `smoother_fn` callback) | Single-panel |
+| `render_flexplot(df, dependent, variables=(), paneled_vars=(), **kwargs)` | Wrapper returning `{"chart", "width", "height"}` or `{"error"}` | Single-panel |
+| `bin_continuous(values, n_bins=3)` / `compute_panel_summary(values, intervals=...)` / `beeswarm_offsets(...)` / `build_label_expr(...)` | Shared binning, interval summaries, beeswarm jitter, and Vega axis `labelExpr` helpers | — |
+
+### Shared Binning & Palettes (`jasp_graphs.binning`, `jasp_graphs._palettes`)
+- `pretty_breaks()`, `histogram_bin_edges()`, `bw_nrd0()`, `gaussian_kde()`, `fft_gaussian_kde()` (exact R `stats::density` linear-binning + FFT Gaussian convolution).
+- `JASP_PALETTES` / `resolve_palette(name)`: `"colorblind"` (Okabe-Ito, 8), `"colorblindalt"` (Tol, 9), `"viridis"` (8), `"ggplot2"` (8), `"gray"`/`"grey"` (6), custom hex sequence, or `None`/`"default"` (theme default).
+- `EXTRA_DISCRETE_PALETTES`, `CONTINUOUS_SCHEME_MAP`, `R_NAMED_COLORS`, `sanitize_css_color()`, `resolve_discrete_palette()`, `resolve_continuous_scheme()`, `discrete_color_scale()`.
 
 ### Diagnostics & Model Evaluation (`jasp_graphs.diagnostics`)
 
@@ -64,9 +89,6 @@ Theme-free Vega-Lite v6 Chart         • to_dict(validate=False)          • A
 | `bf_sequential(n, bf10, show_evidence_bands=True, ...)` | Sequential BF trajectory with Jeffreys evidence bands |
 | `bf_pizza(bf10, hypothesis="two-sided", size=84)` | Standalone Bayesian evidence probability wheel |
 | `jeffreys_evidence_label()`, `bf_symbol()`, `format_bf_text()`, `bf_posterior_probs()` | Shared Jeffreys labeling & formatting helpers |
-
-### Shared Palettes (`jasp_graphs._palettes`)
-- `JASP_PALETTES` / `resolve_palette(name)`: `"colorblind"` (Okabe-Ito, 8), `"colorblindalt"` (Tol, 9), `"viridis"` (8), `"ggplot2"` (8), `"gray"`/`"grey"` (6), custom hex sequence, or `None`/`"default"` (theme default).
 
 ---
 

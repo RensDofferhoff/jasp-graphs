@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 from statistics import NormalDist
-from typing import Any, Mapping, Sequence
+from typing import Any, Literal, Mapping, Sequence
 
 import altair as alt
 import numpy as np
@@ -297,7 +297,7 @@ def bar_plot(
 
     bars = (
         alt.Chart(df)
-        .mark_bar(width={"band": 0.55}, opacity=0.85)
+        .mark_bar(width={"band": 0.55}, opacity=0.85, clip=True)
         .encode(
             x=x_enc,
             y=alt.Y("estimate:Q", title=y_title, scale=y_scale),
@@ -2077,4 +2077,303 @@ def frequency_bar(
     if position == "dodge":
         enc["xOffset"] = alt.XOffset("group:N", sort=g_ord)
 
-    return alt.Chart(df).mark_bar(opacity=0.82).encode(**enc).properties(width=width, height=height)
+    return alt.Chart(df).mark_bar(opacity=0.82, clip=True).encode(**enc).properties(width=width, height=height)
+
+
+def pair_bar_chart(
+    label1: str,
+    label2: str,
+    mean1: float,
+    mean2: float,
+    se1: float,
+    se2: float,
+    n: int,
+    *,
+    error_type: Literal["ci", "se"] = "ci",
+    ci_level: float = 0.95,
+    fix_zero: bool = True,
+    group_label: str = "Measure",
+    value_label: str | None = None,
+    se_label: str = "SE",
+    width: int = 420,
+    height: int = 300,
+) -> alt.Chart | alt.LayerChart:
+    """Build JASP's Paired Samples bar chart with Morey/within-subjects SE or Student-t CI error bars.
+
+    Gracefully omits error bars when `n < 2` or SEs are non-finite so emitted Vega-Lite JSON never
+    contains raw `NaN` values. Pure NumPy/stdlib (zero SciPy dependency).
+    """
+    l1 = decode_label(str(label1))
+    l2 = decode_label(str(label2))
+    m1 = float(mean1)
+    m2 = float(mean2)
+    s1 = float(se1)
+    s2 = float(se2)
+    n_obs = int(n)
+    val_lbl = decode_label(value_label) if value_label is not None else "Mean"
+
+    ci_lo: list[float] | None = None
+    ci_hi: list[float] | None = None
+    if error_type == "se":
+        lbl = decode_label(se_label)
+        if n_obs >= 2 and math.isfinite(s1) and math.isfinite(s2):
+            ci_lo = [m1 - s1, m2 - s2]
+            ci_hi = [m1 + s1, m2 + s2]
+    else:
+        cl = float(ci_level)
+        if math.isfinite(cl) and 1.0 < cl < 100.0:
+            cl = cl / 100.0
+        if not math.isfinite(cl) or cl <= 0.0 or cl >= 1.0:
+            cl = 0.95
+        lbl = f"{int(round(cl * 100))}% CI"
+        if n_obs >= 2 and math.isfinite(s1) and math.isfinite(s2):
+            crit = _t_crit(cl, max(n_obs - 1, 1))
+            half1 = crit * s1
+            half2 = crit * s2
+            ci_lo = [m1 - half1, m2 - half2]
+            ci_hi = [m1 + half1, m2 + half2]
+
+    return bar_plot(
+        groups=[l1, l2],
+        estimates=[m1, m2],
+        ci_lower=ci_lo,
+        ci_upper=ci_hi,
+        group_label=group_label,
+        value_label=val_lbl,
+        interval_label=lbl,
+        fix_zero=fix_zero,
+        width=width,
+        height=height,
+    )
+
+
+def _rankdata_average(arr: np.ndarray) -> np.ndarray:
+    """1-based average-tie ranks matching `scipy.stats.rankdata(..., method='average')` (pure NumPy)."""
+    n = len(arr)
+    if n == 0:
+        return np.array([], dtype=np.float64)
+    order = np.argsort(arr, kind="mergesort")
+    sorted_arr = arr[order]
+    ranks = np.empty(n, dtype=np.float64)
+    i = 0
+    while i < n:
+        j = i
+        while j + 1 < n and sorted_arr[j + 1] == sorted_arr[i]:
+            j += 1
+        avg_rank = 0.5 * (i + j) + 1.0
+        ranks[order[i : j + 1]] = avg_rank
+        i = j + 1
+    return ranks
+
+
+def _safe_scale_vec(arr: np.ndarray) -> tuple[np.ndarray, float, float]:
+    """Center and scale a finite 1D array to O(1) without overflow."""
+    from .binning import _safe_mean_and_std
+
+    mu, _ = _safe_mean_and_std(arr, ddof=1)
+    if not math.isfinite(mu):
+        mu = 0.0
+    d = arr - mu
+    s = float(np.max(np.abs(d))) if len(d) > 0 else 0.0
+    if not math.isfinite(s) or s <= 0.0:
+        return (np.zeros_like(arr, dtype=np.float64), mu, 0.0)
+    return (d / s, mu, s)
+
+
+def _safe_corrcoef_pair(xi: np.ndarray, xj: np.ndarray) -> float:
+    if len(xi) < 2:
+        return math.nan
+    ui, _, si = _safe_scale_vec(xi)
+    uj, _, sj = _safe_scale_vec(xj)
+    if si <= 0.0 or sj <= 0.0:
+        return math.nan
+    denom = math.sqrt(float(np.dot(ui, ui)) * float(np.dot(uj, uj)))
+    if denom <= 0.0 or not math.isfinite(denom):
+        return math.nan
+    return float(max(-1.0, min(1.0, float(np.dot(ui, uj)) / denom)))
+
+
+def correlation_matrix_grid(
+    columns: Sequence[np.ndarray | Sequence[float]],
+    var_labels: Sequence[str],
+    *,
+    show_density: bool = True,
+    stat_mat: np.ndarray | None = None,
+    stat_prefix: str = "r",
+    ci_lower_mat: np.ndarray | None = None,
+    ci_upper_mat: np.ndarray | None = None,
+    cell_size: int = 145,
+    max_vars: int = 6,
+    use_ranks: bool = False,
+    lower_panels: Mapping[tuple[int, int], alt.TopLevelMixin] | None = None,
+    upper_panels: Mapping[tuple[int, int], alt.TopLevelMixin] | None = None,
+    scatter_upper: bool = False,
+) -> alt.VConcatChart | None:
+    """Build JASP's NxN correlation matrix grid (`selectable=False`, non-colliding subcharts).
+
+    Supports:
+    - Diagonal Sturges histogram + KDE curve (`show_density=True`) or bold variable name text
+    - Lower-triangle (default) or upper-triangle (`scatter_upper=True`) OLS scatterplots with `clip=True`
+    - Opposite-triangle correlation text (`stat_mat` + optional `[ci_lo, ci_hi]`) or custom sub-panels
+      (`lower_panels` / `upper_panels`, e.g., Bayesian prior/posterior panels)
+    - Rank transformation (`use_ranks=True`) using pure-NumPy average-tie ranks
+    """
+    from .binning import _safe_std, histogram_bin_edges
+    from .diagnostics import histogram
+
+    p = len(columns)
+    if p < 2:
+        return None
+    eff_p = min(p, max(2, int(max_vars)))
+    base_labels = [decode_label(str(lbl)) for lbl in var_labels[:eff_p]]
+    labels = [f"Ranks of {lbl}" for lbl in base_labels] if use_ranks else base_labels
+
+    def _scatter_cell(
+        xc: np.ndarray,
+        yc: np.ndarray,
+        ax_x_title: str | None,
+        ax_y_title: str | None,
+    ) -> alt.Chart | alt.LayerChart:
+        if len(xc) < 3:
+            return (
+                alt.Chart(pl.DataFrame([{"lbl": "n < 3"}]))
+                .mark_text()
+                .encode(text="lbl:N")
+                .properties(width=cell_size, height=cell_size)
+            )
+        if use_ranks:
+            xc = _rankdata_average(xc)
+            yc = _rankdata_average(yc)
+        pt_df = pl.DataFrame({"x": xc.tolist(), "y": yc.tolist()})
+        x_e = alt.X("x:Q", title=ax_x_title or None, scale=alt.Scale(zero=False))
+        y_e = alt.Y("y:Q", title=ax_y_title or None, scale=alt.Scale(zero=False))
+        sub_layers: list[alt.Chart] = [
+            alt.Chart(pt_df).mark_circle(size=22, opacity=0.6, clip=True).encode(x=x_e, y=y_e)
+        ]
+        if float(np.ptp(xc)) > 0.0:
+            ux, mx, sx = _safe_scale_vec(xc)
+            uy, my, sy = _safe_scale_vec(yc)
+            if sx > 0.0:
+                sxx = float(np.dot(ux, ux))
+                slope_s = float(np.dot(ux, uy)) / sxx if sxx > 0.0 else 0.0
+                gx = [float(xc.min()), float(xc.max())]
+                gy = [
+                    my + sy * slope_s * ((gx[0] - mx) / sx),
+                    my + sy * slope_s * ((gx[1] - mx) / sx),
+                ]
+                sub_layers.append(
+                    alt.Chart(pl.DataFrame({"x": gx, "y": gy}))
+                    .mark_line(strokeWidth=1.5, clip=True)
+                    .encode(x=x_e, y=y_e)
+                )
+        return alt.layer(*sub_layers).properties(width=cell_size, height=cell_size)
+
+    def _stat_text_cell(i: int, j: int) -> alt.Chart:
+        if stat_mat is not None:
+            val = float(stat_mat[i, j])
+        else:
+            xv = np.asarray(columns[i], dtype=np.float64)
+            yv = np.asarray(columns[j], dtype=np.float64)
+            ok = np.isfinite(xv) & np.isfinite(yv)
+            if int(np.sum(ok)) >= 3:
+                xok, yok = xv[ok], yv[ok]
+                if use_ranks:
+                    xok = _rankdata_average(xok)
+                    yok = _rankdata_average(yok)
+                val = _safe_corrcoef_pair(xok, yok)
+            else:
+                val = math.nan
+        txt = f"{stat_prefix} = {val:.3f}" if math.isfinite(val) else "NA"
+        has_ci = (
+            ci_lower_mat is not None
+            and ci_upper_mat is not None
+            and math.isfinite(float(ci_lower_mat[i, j]))
+            and math.isfinite(float(ci_upper_mat[i, j]))
+        )
+        if has_ci and ci_lower_mat is not None and ci_upper_mat is not None:
+            lo_v = float(ci_lower_mat[i, j])
+            hi_v = float(ci_upper_mat[i, j])
+            txt = f"{txt}\n[{lo_v:.3f}, {hi_v:.3f}]"
+            return (
+                alt.Chart(pl.DataFrame([{"lbl": txt}]))
+                .mark_text(lineBreak="\n")
+                .encode(text="lbl:N")
+                .properties(width=cell_size, height=cell_size)
+            )
+        return (
+            alt.Chart(pl.DataFrame([{"lbl": txt}]))
+            .mark_text()
+            .encode(text="lbl:N")
+            .properties(width=cell_size, height=cell_size)
+        )
+
+    vrows: list[alt.HConcatChart] = []
+    has_custom_panels = bool(lower_panels or upper_panels)
+    for i in range(eff_p):
+        hcells: list[alt.TopLevelMixin] = []
+        for j in range(eff_p):
+            if i == j:
+                vals = np.asarray(columns[i], dtype=np.float64)
+                vals = vals[np.isfinite(vals)]
+                if use_ranks and len(vals) > 0:
+                    vals = _rankdata_average(vals)
+                if show_density and len(vals) >= 3 and float(np.ptp(vals)) > 0.0:
+                    sd_i = _safe_std(vals, ddof=1)
+                    edges_i = (
+                        histogram_bin_edges(vals, bin_width_type="sturges")[0]
+                        if len(vals) >= 2 and math.isfinite(sd_i) and sd_i > 0.0
+                        else None
+                    )
+                    hcells.append(
+                        histogram(
+                            vals,
+                            bin_edges=edges_i,
+                            show_density_curve=True,
+                            x_label=labels[i] if i == eff_p - 1 else "",
+                            y_label="Density" if j == 0 else "",
+                            width=cell_size,
+                            height=cell_size,
+                        )
+                    )
+                else:
+                    hcells.append(
+                        alt.Chart(pl.DataFrame([{"lbl": labels[i]}]))
+                        .mark_text(fontWeight="bold")
+                        .encode(text="lbl:N")
+                        .properties(width=cell_size, height=cell_size)
+                    )
+            elif (i < j and scatter_upper) or (i > j and not scatter_upper):
+                xv = np.asarray(columns[j], dtype=np.float64)
+                yv = np.asarray(columns[i], dtype=np.float64)
+                ok = np.isfinite(xv) & np.isfinite(yv)
+                hcells.append(
+                    _scatter_cell(
+                        xv[ok],
+                        yv[ok],
+                        labels[j] if i == eff_p - 1 else None,
+                        labels[i] if j == 0 else None,
+                    )
+                )
+            elif i > j and scatter_upper:
+                panel = (lower_panels or {}).get((i, j))
+                if panel is not None:
+                    hcells.append(panel)
+                else:
+                    hcells.append(
+                        alt.Chart(pl.DataFrame([{"lbl": ""}]))
+                        .mark_text()
+                        .encode(text="lbl:N")
+                        .properties(width=cell_size, height=cell_size)
+                    )
+            else:
+                panel = (upper_panels or {}).get((i, j))
+                if panel is not None:
+                    hcells.append(panel)
+                else:
+                    hcells.append(_stat_text_cell(i, j))
+        vrows.append(alt.hconcat(*hcells, spacing=6))
+
+    grid = alt.vconcat(*vrows, spacing=6)
+    if has_custom_panels:
+        return grid.resolve_scale(x="independent", y="independent", color="independent")
+    return grid.resolve_scale(x="independent", y="independent")
