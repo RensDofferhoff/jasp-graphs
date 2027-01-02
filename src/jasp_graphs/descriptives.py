@@ -1285,6 +1285,7 @@ def box_plot(
                     x=alt.X("value:Q", title=value_label, scale=alt.Scale(zero=False)),
                     y=alt.Y("pos_lo:Q", axis=grp_axis, scale=grp_scale),
                     y2="pos_hi:Q",
+                    detail=alt.Detail("group:N"),
                     color=_grp_color(),
                 )
             )
@@ -1343,6 +1344,7 @@ def box_plot(
                     x=alt.X("pos_lo:Q", axis=grp_axis, scale=grp_scale),
                     x2="pos_hi:Q",
                     y=alt.Y("value:Q", title=value_label, scale=alt.Scale(zero=False)),
+                    detail=alt.Detail("group:N"),
                     color=_grp_color(),
                 )
             )
