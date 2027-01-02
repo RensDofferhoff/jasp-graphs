@@ -296,7 +296,7 @@ def _add_jeffreys_layers(
         lbl_df = labels_df.with_columns(pl.lit(float(x_max)).alias("x_edge"))
         out.append(
             alt.Chart(lbl_df)
-            .mark_text(align="right", dx=-4, fontSize=9.5, opacity=0.65)
+            .mark_text(align="right", baseline="middle", dx=-4, fontSize=9.5, opacity=0.65)
             .encode(x="x_edge:Q", y="y:Q", text="evidence:N")
         )
     return out

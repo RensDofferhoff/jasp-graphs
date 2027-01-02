@@ -13,7 +13,7 @@ import polars as pl
 
 from ._labels import decode_label
 from ._palettes import resolve_palette
-from .binning import gaussian_kde as _gaussian_kde
+from .binning import bw_nrd0 as _bw_nrd0, gaussian_kde as _gaussian_kde
 
 
 def _betacf(a: float, b: float, x: float) -> float:
@@ -391,16 +391,21 @@ def qq_plot(
         tooltips.insert(0, alt.Tooltip("_row_id:Q", title="Row"))
     pts_df = pl.DataFrame(pts_data)
 
-    lo = float(min(theo.min(), sample_sorted.min()))
-    hi = float(max(theo.max(), sample_sorted.max()))
-    ref_df = pl.DataFrame({"x": [lo, hi], "y": [lo, hi]})
+    theo_lo = float(theo.min())
+    theo_hi = float(theo.max())
+    ref_df = pl.DataFrame({"x": [theo_lo, theo_hi], "y": [theo_lo, theo_hi]})
+
+    x_scale = alt.Scale(zero=False, nice=5)
+    y_scale = alt.Scale(zero=False, nice=5)
+    x_axis = alt.Axis(tickCount=5)
+    y_axis = alt.Axis(tickCount=5)
 
     ref_line = (
         alt.Chart(ref_df)
         .mark_line(strokeDash=[5, 4], strokeWidth=1.5, opacity=0.75, clip=True)
         .encode(
-            x=alt.X("x:Q", title=x_label, scale=alt.Scale(zero=False)),
-            y=alt.Y("y:Q", title=y_label, scale=alt.Scale(zero=False)),
+            x=alt.X("x:Q", title=x_label, scale=x_scale, axis=x_axis),
+            y=alt.Y("y:Q", title=y_label, scale=y_scale, axis=y_axis),
         )
     )
 
@@ -410,8 +415,8 @@ def qq_plot(
             alt.Chart(pts_df)
             .mark_circle(clip=True)
             .encode(
-                x=alt.X("theoretical:Q", title=x_label, scale=alt.Scale(zero=False)),
-                y=alt.Y("sample:Q", title=y_label, scale=alt.Scale(zero=False)),
+                x=alt.X("theoretical:Q", title=x_label, scale=x_scale, axis=x_axis),
+                y=alt.Y("sample:Q", title=y_label, scale=y_scale, axis=y_axis),
                 opacity=alt.when(sel).then(alt.value(0.92)).otherwise(alt.value(0.25)),
                 size=alt.when(sel).then(alt.value(65)).otherwise(alt.value(36)),
                 tooltip=tooltips,
@@ -423,8 +428,8 @@ def qq_plot(
             alt.Chart(pts_df)
             .mark_circle(size=40, opacity=0.75, clip=True)
             .encode(
-                x=alt.X("theoretical:Q", title=x_label, scale=alt.Scale(zero=False)),
-                y=alt.Y("sample:Q", title=y_label, scale=alt.Scale(zero=False)),
+                x=alt.X("theoretical:Q", title=x_label, scale=x_scale, axis=x_axis),
+                y=alt.Y("sample:Q", title=y_label, scale=y_scale, axis=y_axis),
                 tooltip=tooltips,
             )
         )
@@ -451,8 +456,8 @@ def qq_plot(
             alt.Chart(band_df)
             .mark_area(opacity=0.18, clip=True)
             .encode(
-                x=alt.X("x:Q", title=x_label, scale=alt.Scale(zero=False)),
-                y=alt.Y("lo:Q", title=y_label, scale=alt.Scale(zero=False)),
+                x=alt.X("x:Q", title=x_label, scale=x_scale, axis=x_axis),
+                y=alt.Y("lo:Q", title=y_label, scale=y_scale, axis=y_axis),
                 y2="hi:Q",
             )
         )
@@ -545,8 +550,12 @@ def raincloud(
         # 1. Half-violin KDE placed on the positive side `[g_idx + 0.06, g_idx + 0.42]`
         if show_density and len(g_vals) >= 2:
             lo, hi = float(g_vals.min()), float(g_vals.max())
-            pad = max((hi - lo) * 0.15, 1e-3)
-            grid = np.linspace(lo - pad, hi + pad, 64)
+            bw = _bw_nrd0(g_vals)
+            if hi > lo and math.isfinite(bw) and bw > 0.0:
+                pad = 3.0 * bw
+            else:
+                pad = max((hi - lo) * 0.15, 1e-3)
+            grid = np.linspace(lo - pad, hi + pad, 128)
             dens = _gaussian_kde(g_vals, grid)
             peak = float(dens.max()) if float(dens.max()) > 0 else 1.0
             scaled = (dens / peak) * 0.34
@@ -640,6 +649,9 @@ def raincloud(
             )
         )
 
+    val_scale = alt.Scale(zero=False, nice=5)
+    val_axis = alt.Axis(tickCount=5)
+
     axis_attached = False
     if horizontal:
         if kde_rows:
@@ -648,7 +660,7 @@ def raincloud(
                 alt.Chart(kde_df)
                 .mark_area(opacity=0.45, interpolate="monotone", clip=True)
                 .encode(
-                    x=alt.X("value:Q", title=value_label, scale=alt.Scale(zero=False)),
+                    x=alt.X("value:Q", title=value_label, scale=val_scale, axis=val_axis),
                     y=alt.Y("pos_base:Q", axis=grp_axis, scale=grp_scale),
                     y2="pos_top:Q",
                     color=_grp_color(title=group_label),
@@ -657,7 +669,11 @@ def raincloud(
             axis_attached = True
         if box_rows:
             box_df = pl.DataFrame(box_rows)
-            bx = alt.X("w_lo:Q", title=value_label, scale=alt.Scale(zero=False)) if not axis_attached else "w_lo:Q"
+            bx = (
+                alt.X("w_lo:Q", title=value_label, scale=val_scale, axis=val_axis)
+                if not axis_attached
+                else "w_lo:Q"
+            )
             by = alt.Y("pos:Q", axis=grp_axis, scale=grp_scale) if not axis_attached else "pos:Q"
             axis_attached = True
             layers.append(
@@ -688,7 +704,11 @@ def raincloud(
                 .encode(x="median:Q", y="pos_lo:Q", y2="pos_hi:Q")
             )
         if pt_rows:
-            px = alt.X("value:Q", title=value_label, scale=alt.Scale(zero=False)) if not axis_attached else "value:Q"
+            px = (
+                alt.X("value:Q", title=value_label, scale=val_scale, axis=val_axis)
+                if not axis_attached
+                else "value:Q"
+            )
             py = alt.Y("pos:Q", axis=grp_axis, scale=grp_scale) if not axis_attached else "pos:Q"
             layers.append(_build_points_layer(pl.DataFrame(pt_rows), px, py))
     else:
@@ -700,7 +720,7 @@ def raincloud(
                 .encode(
                     x=alt.X("pos_base:Q", axis=grp_axis, scale=grp_scale),
                     x2="pos_top:Q",
-                    y=alt.Y("value:Q", title=value_label, scale=alt.Scale(zero=False)),
+                    y=alt.Y("value:Q", title=value_label, scale=val_scale, axis=val_axis),
                     color=_grp_color(title=group_label),
                 )
             )
@@ -708,7 +728,11 @@ def raincloud(
         if box_rows:
             box_df = pl.DataFrame(box_rows)
             bx = alt.X("pos:Q", axis=grp_axis, scale=grp_scale) if not axis_attached else "pos:Q"
-            by = alt.Y("w_lo:Q", title=value_label, scale=alt.Scale(zero=False)) if not axis_attached else "w_lo:Q"
+            by = (
+                alt.Y("w_lo:Q", title=value_label, scale=val_scale, axis=val_axis)
+                if not axis_attached
+                else "w_lo:Q"
+            )
             axis_attached = True
             layers.append(
                 alt.Chart(box_df)
@@ -739,7 +763,11 @@ def raincloud(
             )
         if pt_rows:
             px = alt.X("pos:Q", axis=grp_axis, scale=grp_scale) if not axis_attached else "pos:Q"
-            py = alt.Y("value:Q", title=value_label, scale=alt.Scale(zero=False)) if not axis_attached else "value:Q"
+            py = (
+                alt.Y("value:Q", title=value_label, scale=val_scale, axis=val_axis)
+                if not axis_attached
+                else "value:Q"
+            )
             layers.append(_build_points_layer(pl.DataFrame(pt_rows), px, py))
 
     return alt.layer(*layers).properties(width=width, height=height)

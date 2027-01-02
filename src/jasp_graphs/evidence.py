@@ -175,30 +175,54 @@ def jeffreys_thresholds_df(
         if lo_bound <= yv <= hi_bound:
             rule_rows.append({"y": yv, "is_null": math.isclose(c, 1.0)})
 
-    # Band intervals on BF scale (low, high, label)
+    # Band intervals on BF scale: (low, high, label, is_bounded)
     band_specs = [
-        (1.0, 3.0, f"Anecdotal ({top_lbl})"),
-        (3.0, 10.0, f"Moderate ({top_lbl})"),
-        (10.0, 30.0, f"Strong ({top_lbl})"),
-        (30.0, 100.0, f"Very strong ({top_lbl})"),
-        (100.0, 1e6, f"Extreme ({top_lbl})"),
-        (1.0 / 3.0, 1.0, f"Anecdotal ({bot_lbl})"),
-        (1.0 / 10.0, 1.0 / 3.0, f"Moderate ({bot_lbl})"),
-        (1.0 / 30.0, 1.0 / 10.0, f"Strong ({bot_lbl})"),
-        (1.0 / 100.0, 1.0 / 30.0, f"Very strong ({bot_lbl})"),
-        (1e-6, 1.0 / 100.0, f"Extreme ({bot_lbl})"),
+        (1.0, 3.0, f"Anecdotal ({top_lbl})", True),
+        (3.0, 10.0, f"Moderate ({top_lbl})", True),
+        (10.0, 30.0, f"Strong ({top_lbl})", True),
+        (30.0, 100.0, f"Very strong ({top_lbl})", True),
+        (100.0, 1e6, f"Extreme ({top_lbl})", False),
+        (1.0 / 3.0, 1.0, f"Anecdotal ({bot_lbl})", True),
+        (1.0 / 10.0, 1.0 / 3.0, f"Moderate ({bot_lbl})", True),
+        (1.0 / 30.0, 1.0 / 10.0, f"Strong ({bot_lbl})", True),
+        (1.0 / 100.0, 1.0 / 30.0, f"Very strong ({bot_lbl})", True),
+        (1e-6, 1.0 / 100.0, f"Extreme ({bot_lbl})", False),
     ]
 
     label_rows: list[dict[str, float | str]] = []
-    for b_lo, b_hi, lbl in band_specs:
-        y_lo = max(_to_y(b_lo), lo_bound)
-        y_hi = min(_to_y(b_hi), hi_bound)
-        if y_hi <= y_lo:
+    for b_lo, b_hi, lbl, is_bounded in band_specs:
+        band_y_lo = _to_y(b_lo)
+        band_y_hi = _to_y(b_hi)
+        y_lo = max(band_y_lo, lo_bound)
+        y_hi = min(band_y_hi, hi_bound)
+        if y_hi <= y_lo + 1e-12:
             continue
-        if bf_type == "LogBF10":
-            y_mid = 0.5 * (y_lo + y_hi)
+        if is_bounded:
+            if bf_type == "LogBF10":
+                y_mid = 0.5 * (band_y_lo + band_y_hi)
+            else:
+                y_mid = math.sqrt(b_lo * b_hi)
         else:
-            y_mid = math.sqrt(y_lo * y_hi)
+            if bf_type == "LogBF10":
+                y_mid = 0.5 * (y_lo + y_hi)
+            elif b_lo >= 1.0:
+                if hi_bound >= b_hi:
+                    eff_hi = b_hi
+                elif hi_bound > 0.0:
+                    nice_hi = 10.0 ** math.ceil(math.log10(hi_bound))
+                    eff_hi = min(b_hi, max(y_hi, nice_hi))
+                else:
+                    eff_hi = y_hi
+                y_mid = math.sqrt(b_lo * eff_hi)
+            else:
+                if lo_bound <= b_lo:
+                    eff_lo = b_lo
+                elif lo_bound > 0.0:
+                    nice_lo = 10.0 ** math.floor(math.log10(lo_bound))
+                    eff_lo = max(b_lo, min(y_lo, nice_lo))
+                else:
+                    eff_lo = y_lo
+                y_mid = math.sqrt(eff_lo * b_hi)
         label_rows.append({"y": y_mid, "evidence": lbl})
 
     rules_df = (

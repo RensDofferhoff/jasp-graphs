@@ -701,3 +701,131 @@ def test_extreme_scale_plots_no_overflow_warnings(scale: float) -> None:
     assert sc.to_dict() is not None
     assert sc_m.to_dict() is not None
     assert len(edges) >= 2
+
+
+def test_w7_raincloud_tails_bf_sequential_labels_and_qq_clamping() -> None:
+    """Regression tests for raincloud 3*bw KDE tails, BF sequential Anecdotal centering, and Q-Q line clamping."""
+    import os
+    import subprocess
+
+    # 1. Raincloud KDE tails extend by 3 * bw_nrd0 beyond [min, max] and taper smoothly to ~0
+    rng = np.random.default_rng(2027)
+    g1 = rng.normal(250.0, 22.0, 20)
+    g2 = rng.normal(230.0, 30.0, 20)
+    rc_v = jg.raincloud(["Zebra"] * 20 + ["Alpha"] * 20, np.concatenate([g1, g2]), group_order=["Zebra", "Alpha"])
+    rc_v_spec = _to_strict_json_spec(rc_v)
+    kde_ds = rc_v_spec["datasets"][rc_v_spec["layer"][0]["data"]["name"]]
+    for g_name, arr in (("Zebra", g1), ("Alpha", g2)):
+        rows = [r for r in kde_ds if r["group"] == g_name]
+        assert len(rows) == 128
+        bw = jg.bw_nrd0(arr)
+        assert rows[0]["value"] == pytest.approx(float(arr.min()) - 3.0 * bw, rel=1e-9)
+        assert rows[-1]["value"] == pytest.approx(float(arr.max()) + 3.0 * bw, rel=1e-9)
+        # Tapered ends are < 1% of half-violin peak height (0.34)
+        assert (rows[0]["pos_top"] - rows[0]["pos_base"]) / 0.34 < 0.01
+        assert (rows[-1]["pos_top"] - rows[-1]["pos_base"]) / 0.34 < 0.01
+    assert rc_v_spec["layer"][0]["encoding"]["y"]["scale"]["nice"] == 5
+    assert rc_v_spec["layer"][0]["encoding"]["y"]["axis"]["tickCount"] == 5
+
+    diff_vals = rng.normal(-1.8, 1.1, 16)
+    rc_h = jg.raincloud(["pair_a - pair_b"] * 16, diff_vals, horizontal=True)
+    rc_h_spec = _to_strict_json_spec(rc_h)
+    assert rc_h_spec["layer"][0]["encoding"]["x"]["scale"]["nice"] == 5
+    assert rc_h_spec["layer"][0]["encoding"]["x"]["axis"]["tickCount"] == 5
+
+    # 2. BF sequential Jeffreys labels sit at true band midpoints (sqrt(1/3), sqrt(3)) with baseline="middle"
+    _, lbl_bf10 = jg.jeffreys_thresholds_df(0.6989, 8.5e7, bf_type="BF10", hypothesis="two-sided")
+    pos_bf10 = dict(zip(lbl_bf10["evidence"].to_list(), lbl_bf10["y"].to_list()))
+    assert pos_bf10["Anecdotal (H₁)"] == pytest.approx(math.sqrt(3.0), rel=1e-12)
+    assert pos_bf10["Anecdotal (H₀)"] == pytest.approx(math.sqrt(1.0 / 3.0), rel=1e-12)
+
+    _, lbl_bf01 = jg.jeffreys_thresholds_df(3.6e-9, 1.307, bf_type="BF01", hypothesis="greater")
+    pos_bf01 = dict(zip(lbl_bf01["evidence"].to_list(), lbl_bf01["y"].to_list()))
+    assert pos_bf01["Anecdotal (H₀)"] == pytest.approx(math.sqrt(3.0), rel=1e-12)
+    assert pos_bf01["Anecdotal (H₊)"] == pytest.approx(math.sqrt(1.0 / 3.0), rel=1e-12)
+
+    _, lbl_log = jg.jeffreys_thresholds_df(-0.35, 2.0, bf_type="LogBF10", hypothesis="two-sided")
+    pos_log = dict(zip(lbl_log["evidence"].to_list(), lbl_log["y"].to_list()))
+    assert pos_log["Anecdotal (H₁)"] == pytest.approx(0.5 * math.log(3.0), rel=1e-12)
+    assert pos_log["Anecdotal (H₀)"] == pytest.approx(-0.5 * math.log(3.0), rel=1e-12)
+
+    # Extreme overflow safeguard (no 10**309 OverflowError)
+    jg.jeffreys_thresholds_df(1.0, 1.5e308, bf_type="BF10", hypothesis="two-sided")
+
+    seq_bf10 = jg.bf_sequential(np.arange(2, 61), np.geomspace(0.7, 8.5e7, 59), bf_type="BF10", hypothesis="two-sided")
+    seq_bf01 = jg.bf_sequential(np.arange(1, 61), np.geomspace(0.76, 2.8e8, 60), bf_type="BF01", hypothesis="greater")
+    seq_bf10_spec = _to_strict_json_spec(seq_bf10)
+    seq_bf01_spec = _to_strict_json_spec(seq_bf01)
+    for sp in (seq_bf10_spec, seq_bf01_spec):
+        text_layers = [
+            ly for ly in sp["vconcat"][1]["layer"]
+            if isinstance(ly.get("mark"), dict) and ly["mark"].get("type") == "text"
+        ]
+        assert len(text_layers) == 1
+        assert text_layers[0]["mark"]["baseline"] == "middle"
+
+    # 3. Q-Q reference line clamped strictly to [min(theo), max(theo)] despite extreme outlier
+    outlier_vals = np.array(
+        [-0.87, -0.68, -0.61, -0.53, -0.51, -0.45, -0.34, -0.28, -0.23, -0.20, -0.02, 0.06, 0.32, 0.39, 0.64, 3.42]
+    )
+    qq_out = jg.qq_plot(outlier_vals, standardize=False, ci_level=0.95)
+    qq_spec = _to_strict_json_spec(qq_out)
+    # Layer 0 = CI band, Layer 1 = ref_line, Layer 2 = points
+    ref_rows = qq_spec["datasets"][qq_spec["layer"][1]["data"]["name"]]
+    pts_rows = qq_spec["datasets"][qq_spec["layer"][2]["data"]["name"]]
+    theo_vals = [r["theoretical"] for r in pts_rows]
+    assert ref_rows[0]["x"] == pytest.approx(min(theo_vals), rel=1e-12)
+    assert ref_rows[1]["x"] == pytest.approx(max(theo_vals), rel=1e-12)
+    assert ref_rows[1]["x"] < 2.0
+    assert qq_spec["layer"][2]["encoding"]["x"]["scale"]["nice"] == 5
+    assert qq_spec["layer"][2]["encoding"]["y"]["scale"]["nice"] == 5
+    assert qq_spec["layer"][2]["encoding"]["y"]["axis"]["tickCount"] == 5
+
+    # Strict Node VL6 compile check (0 errors, 0 warnings) on all generated specs
+    specs = [
+        rc_v_spec,
+        rc_h_spec,
+        _to_strict_json_spec(jg.raincloud(["A"] * 10, diff_vals[:10], show_density=False)),
+        seq_bf10_spec,
+        seq_bf01_spec,
+        _to_strict_json_spec(jg.bf_sequential(np.arange(2, 20), np.geomspace(0.7, 50.0, 18), bf_type="LogBF10")),
+        qq_spec,
+        _to_strict_json_spec(jg.qq_plot(outlier_vals, standardize=True, ci_level=None, selectable=False)),
+    ]
+    repo_root = Path(__file__).resolve().parents[4]
+    vl_dirs = sorted((repo_root / "web" / "node_modules").glob("**/node_modules/vega-lite"))
+    if not vl_dirs:
+        pytest.skip("vega-lite node_modules not present")
+    vl_v6 = [d for d in vl_dirs if "vega-lite@6" in str(d)]
+    node_mods = str((vl_v6[0] if vl_v6 else vl_dirs[0]).parent)
+    js_script = """
+(async () => {
+  const fs = require("fs"), path = require("path"), { pathToFileURL } = require("url");
+  const nm = process.env.NODE_PATH;
+  const vl = await import(pathToFileURL(path.join(nm, "vega-lite/build/index.js")).href);
+  const vm = await import(pathToFileURL(path.join(nm, "vega/build/vega.module.js")).href);
+  const vega = vm.default && vm.default.parse ? vm.default : vm;
+  const specs = JSON.parse(fs.readFileSync(0, "utf8"));
+  let errs = 0, warns = 0;
+  for (let i = 0; i < specs.length; i++) {
+    const logger = {
+      level: () => 4,
+      warn: (...a) => { warns++; console.error("WARN", i, ...a); },
+      error: (...a) => { errs++; console.error("ERR", i, ...a); },
+      info: () => {}, debug: () => {}
+    };
+    const c = vl.compile(specs[i], { logger });
+    vega.parse(c.spec);
+  }
+  if (errs > 0 || warns > 0) process.exit(1);
+})();
+"""
+    proc = subprocess.run(
+        ["node", "-e", js_script],
+        input=json.dumps(specs, allow_nan=False),
+        text=True,
+        capture_output=True,
+        env=dict(os.environ, NODE_PATH=node_mods),
+        check=False,
+    )
+    assert proc.returncode == 0, f"Vega-Lite v6 compile errors/warnings:\n{proc.stderr}"
